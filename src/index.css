@@ -1,0 +1,320 @@
+@tailwind base;
+@tailwind components;
+@tailwind utilities;
+
+@layer base {
+  html {
+    scroll-behavior: smooth;
+    font-family: 'Plus Jakarta Sans', 'Inter', system-ui, sans-serif;
+  }
+  body {
+    background-color: #FAFAFC;
+    color: #111827;
+    overflow-x: hidden;
+    padding-bottom: 4.25rem;
+  }
+  @media (min-width: 768px) {
+    body {
+      padding-bottom: 0;
+    }
+  }
+}
+
+.kc-card {
+  @apply bg-white rounded-2xl border border-[#ECEAF5] shadow-[0_2px_12px_rgba(17,24,39,0.03)];
+}
+
+.kc-btn-primary {
+  @apply inline-flex items-center justify-center gap-2 rounded-lg bg-[#6C47FF] px-4 py-2.5 text-sm font-semibold text-white shadow-sm hover:bg-[#5B35F0] transition-colors disabled:opacity-50;
+}
+
+.kc-btn-outline {
+  @apply inline-flex items-center justify-center gap-2 rounded-lg border border-[#E2DFF0] bg-white px-4 py-2.5 text-sm font-semibold text-[#111827] hover:bg-[#F7F5FF] transition-colors;
+}
+
+.kc-input {
+  @apply w-full rounded-lg border border-[#E2DFF0] bg-white px-3.5 py-2.5 text-sm text-[#111827] placeholder:text-[#9CA3AF] focus:border-[#6C47FF] focus:outline-none focus:ring-2 focus:ring-[#6C47FF]/15;
+}
+
+/* ==========================================================================
+   ACCESSIBILITY & VISION IMPROVEMENT MODES (Applies across all pages)
+   ========================================================================== */
+html.kc-text-large {
+  font-size: 112.5%;
+}
+html.kc-text-large body {
+  line-height: 1.6;
+}
+
+html.kc-text-xlarge {
+  font-size: 125%;
+}
+html.kc-text-xlarge body {
+  line-height: 1.65;
+}
+
+/* 1. High Contrast Light (WCAG AAA >= 7:1 contrast for low vision) */
+html.kc-vision-high-contrast body,
+html.kc-vision-high-contrast .min-h-screen,
+html.kc-vision-high-contrast [class*="bg-[#FAFAFC]"],
+html.kc-vision-high-contrast [class*="bg-[#F7F6FB]"],
+html.kc-vision-high-contrast [class*="bg-[#F9FAFB]"],
+html.kc-vision-high-contrast [class*="bg-[#FAF9FF]"] {
+  background-color: #ffffff !important;
+  color: #000000 !important;
+  letter-spacing: 0.01em;
+}
+
+html.kc-vision-high-contrast [class*="bg-[#F5F3FF]"],
+html.kc-vision-high-contrast [class*="bg-[#F6F4FF]"],
+html.kc-vision-high-contrast [class*="bg-[#F7F6FC]"],
+html.kc-vision-high-contrast [class*="bg-[#ECFDF5]"],
+html.kc-vision-high-contrast [class*="bg-[#FEF2F2]"],
+html.kc-vision-high-contrast [class*="bg-[#FEF9E7]"],
+html.kc-vision-high-contrast [class*="bg-[#F3F4F6]"] {
+  background-color: #f3f4f6 !important;
+  color: #000000 !important;
+}
+
+html.kc-vision-high-contrast .kc-card,
+html.kc-vision-high-contrast .kc-btn-outline,
+html.kc-vision-high-contrast .kc-input,
+html.kc-vision-high-contrast header,
+html.kc-vision-high-contrast aside,
+html.kc-vision-high-contrast footer,
+html.kc-vision-high-contrast input,
+html.kc-vision-high-contrast select,
+html.kc-vision-high-contrast textarea {
+  background-color: #ffffff !important;
+  border-color: #000000 !important;
+  color: #000000 !important;
+}
+
+html.kc-vision-high-contrast .kc-card,
+html.kc-vision-high-contrast .kc-input,
+html.kc-vision-high-contrast .kc-btn-outline {
+  border-width: 2px !important;
+}
+
+html.kc-vision-high-contrast .kc-btn-primary,
+html.kc-vision-high-contrast button[class*="bg-[#6C47FF]"],
+html.kc-vision-high-contrast a[class*="bg-[#6C47FF]"] {
+  background-color: #2e026d !important;
+  color: #ffffff !important;
+  border: 2px solid #000000 !important;
+}
+
+html.kc-vision-high-contrast [class*="text-[#6B7280]"],
+html.kc-vision-high-contrast [class*="text-[#4B5563]"],
+html.kc-vision-high-contrast [class*="text-[#9CA3AF]"],
+html.kc-vision-high-contrast [class*="text-[#374151]"] {
+  color: #000000 !important;
+}
+
+html.kc-vision-high-contrast [class*="text-[#6C47FF]"] {
+  color: #2e026d !important;
+}
+
+html.kc-vision-high-contrast [class*="text-[#059669]"],
+html.kc-vision-high-contrast [class*="text-[#047857]"] {
+  color: #064e3b !important;
+}
+
+html.kc-vision-high-contrast [class*="text-[#DC2626]"] {
+  color: #991b1b !important;
+}
+
+html.kc-vision-high-contrast *:focus-visible {
+  outline: 3px solid #005fcc !important;
+  outline-offset: 2px !important;
+}
+
+/* 2. Color-Blind Safe (Okabe-Ito Blue #0072B2 & Vermilion #D55E00 palette) */
+html.kc-vision-colorblind body,
+html.kc-vision-colorblind .min-h-screen {
+  background-color: #ffffff !important;
+  color: #0f172a !important;
+}
+
+html.kc-vision-colorblind .kc-card,
+html.kc-vision-colorblind .kc-input,
+html.kc-vision-colorblind .kc-btn-outline {
+  border-color: #334155 !important;
+  border-width: 1.5px !important;
+}
+
+html.kc-vision-colorblind [class*="text-[#059669]"],
+html.kc-vision-colorblind [class*="text-[#047857]"],
+html.kc-vision-colorblind [class*="text-[#065F46]"] {
+  color: #0072b2 !important;
+}
+
+html.kc-vision-colorblind [class*="bg-[#ECFDF5]"] {
+  background-color: #e6f2fa !important;
+  border-color: #0072b2 !important;
+}
+
+html.kc-vision-colorblind [class*="bg-[#059669]"],
+html.kc-vision-colorblind [class*="bg-[#10B981]"] {
+  background-color: #0072b2 !important;
+}
+
+html.kc-vision-colorblind [class*="text-[#DC2626]"],
+html.kc-vision-colorblind [class*="text-[#B45309]"] {
+  color: #d55e00 !important;
+}
+
+html.kc-vision-colorblind [class*="bg-[#FEF2F2]"],
+html.kc-vision-colorblind [class*="bg-[#FEF9E7]"] {
+  background-color: #fff1e6 !important;
+  border-color: #d55e00 !important;
+}
+
+html.kc-vision-colorblind [class*="text-[#6B7280]"],
+html.kc-vision-colorblind [class*="text-[#9CA3AF]"] {
+  color: #1e293b !important;
+}
+
+/* 3. Dark High-Contrast (Low glare for light sensitivity / photophobia) */
+html.kc-vision-dark-contrast body,
+html.kc-vision-dark-contrast .min-h-screen,
+html.kc-vision-dark-contrast main,
+html.kc-vision-dark-contrast section,
+html.kc-vision-dark-contrast [class*="bg-[#FAFAFC]"],
+html.kc-vision-dark-contrast [class*="bg-[#F7F6FB]"],
+html.kc-vision-dark-contrast [class*="bg-[#F9FAFB]"] {
+  background-color: #0b0f19 !important;
+  color: #ffffff !important;
+}
+
+html.kc-vision-dark-contrast header,
+html.kc-vision-dark-contrast aside,
+html.kc-vision-dark-contrast footer,
+html.kc-vision-dark-contrast .kc-card,
+html.kc-vision-dark-contrast .kc-input,
+html.kc-vision-dark-contrast .kc-btn-outline,
+html.kc-vision-dark-contrast [class*="bg-white"],
+html.kc-vision-dark-contrast .maplibregl-popup-content {
+  background-color: #141b2d !important;
+  color: #ffffff !important;
+  border-color: #475569 !important;
+}
+
+html.kc-vision-dark-contrast [class*="bg-[#F5F3FF]"],
+html.kc-vision-dark-contrast [class*="bg-[#F6F4FF]"],
+html.kc-vision-dark-contrast [class*="bg-[#F7F6FC]"],
+html.kc-vision-dark-contrast [class*="bg-[#FAF9FF]"],
+html.kc-vision-dark-contrast [class*="bg-[#F3F4F6]"],
+html.kc-vision-dark-contrast [class*="bg-[#ECFDF5]"],
+html.kc-vision-dark-contrast [class*="bg-[#FEF2F2]"],
+html.kc-vision-dark-contrast [class*="bg-[#FEF9E7]"],
+html.kc-vision-dark-contrast [class*="bg-[#EEF2FF]"] {
+  background-color: #1e293b !important;
+  color: #ffffff !important;
+  border-color: #475569 !important;
+}
+
+html.kc-vision-dark-contrast input,
+html.kc-vision-dark-contrast select,
+html.kc-vision-dark-contrast textarea {
+  background-color: #0f172a !important;
+  color: #ffffff !important;
+  border-color: #64748b !important;
+}
+
+html.kc-vision-dark-contrast input::placeholder,
+html.kc-vision-dark-contrast textarea::placeholder {
+  color: #94a3b8 !important;
+}
+
+html.kc-vision-dark-contrast .kc-btn-primary,
+html.kc-vision-dark-contrast button[class*="bg-[#6C47FF]"],
+html.kc-vision-dark-contrast a[class*="bg-[#6C47FF]"] {
+  background-color: #ffd60a !important;
+  color: #000000 !important;
+  border-color: #ffd60a !important;
+  font-weight: 800 !important;
+}
+
+html.kc-vision-dark-contrast [class*="border-[#ECEAF5]"],
+html.kc-vision-dark-contrast [class*="border-[#E2DFF0]"],
+html.kc-vision-dark-contrast [class*="border-[#E6E3F4]"],
+html.kc-vision-dark-contrast [class*="border-[#F3F4F6]"],
+html.kc-vision-dark-contrast [class*="border-[#D1FAE5]"] {
+  border-color: #334155 !important;
+}
+
+html.kc-vision-dark-contrast [class*="text-[#111827]"],
+html.kc-vision-dark-contrast [class*="text-[#374151]"],
+html.kc-vision-dark-contrast [class*="text-[#4B5563]"],
+html.kc-vision-dark-contrast [class*="text-[#6B7280]"],
+html.kc-vision-dark-contrast [class*="text-[#9CA3AF]"],
+html.kc-vision-dark-contrast [class*="text-[#065F46]"],
+html.kc-vision-dark-contrast [class*="text-[#92400E]"] {
+  color: #f8fafc !important;
+}
+
+html.kc-vision-dark-contrast [class*="text-[#6C47FF]"],
+html.kc-vision-dark-contrast [class*="text-[#4F46E5]"] {
+  color: #ffd60a !important;
+}
+
+html.kc-vision-dark-contrast [class*="text-[#059669]"],
+html.kc-vision-dark-contrast [class*="text-[#047857]"] {
+  color: #38bdf8 !important;
+}
+
+html.kc-vision-dark-contrast [class*="text-[#DC2626]"] {
+  color: #fb923c !important;
+}
+
+html.kc-vision-dark-contrast *:focus-visible {
+  outline: 3px solid #ffd60a !important;
+  outline-offset: 2px !important;
+}
+
+/* Scrollable box that reveals scrollbar and scrolls cleanly on hover */
+.kc-hover-scroll {
+  overflow-y: hidden;
+  overscroll-behavior: contain;
+  scrollbar-width: none;
+}
+.kc-hover-scroll:hover {
+  overflow-y: auto;
+  scrollbar-width: thin;
+  scrollbar-color: #c4b5fd transparent;
+}
+.kc-hover-scroll::-webkit-scrollbar {
+  width: 6px;
+}
+.kc-hover-scroll::-webkit-scrollbar-track {
+  background: transparent;
+}
+.kc-hover-scroll::-webkit-scrollbar-thumb {
+  background: transparent;
+  border-radius: 9999px;
+}
+.kc-hover-scroll:hover::-webkit-scrollbar-thumb {
+  background: #c4b5fd;
+}
+
+@media print {
+  * {
+    -webkit-print-color-adjust: exact !important;
+    print-color-adjust: exact !important;
+  }
+  body * {
+    visibility: hidden !important;
+  }
+  #kc-printable-receipt,
+  #kc-printable-receipt * {
+    visibility: visible !important;
+  }
+  #kc-printable-receipt {
+    position: absolute !important;
+    left: 0 !important;
+    top: 0 !important;
+    width: 100% !important;
+    box-shadow: none !important;
+  }
+}

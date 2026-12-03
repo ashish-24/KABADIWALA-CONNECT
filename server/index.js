@@ -1,0 +1,1229 @@
+import express from 'express';
+import cors from 'cors';
+import dotenv from 'dotenv';
+import bcrypt from 'bcryptjs';
+import jwt from 'jsonwebtoken';
+import nodemailer from 'nodemailer';
+import { db, initDatabase } from './db.js';
+
+dotenv.config();
+
+const app = express();
+const PORT = process.env.PORT || 3001;
+const JWT_SECRET = process.env.JWT_SECRET || 'kabadiwala-connect-super-secret-jwt-key-2026';
+
+app.use(cors());
+app.use(express.json({ limit: '5mb' }));
+
+let dbInitPromise = null;
+function ensureDbInitialized() {
+  if (!dbInitPromise) {
+    dbInitPromise = initDatabase().catch((err) => {
+      dbInitPromise = null;
+      throw err;
+    });
+  }
+  return dbInitPromise;
+}
+
+app.use('/api', async (_req, _res, next) => {
+  try {
+    await ensureDbInitialized();
+    next();
+  } catch (err) {
+    next(err);
+  }
+});
+
+function signToken(user) {
+  return jwt.sign(
+    { id: user.id, email: user.email, role: user.role, name: user.name },
+    JWT_SECRET,
+    { expiresIn: '7d' }
+  );
+}
+
+function authMiddleware(req, res, next) {
+  const header = req.headers.authorization || '';
+  const token = header.startsWith('Bearer ') ? header.slice(7) : null;
+  if (!token) return res.status(401).json({ error: 'Authentication required' });
+  try {
+    req.user = jwt.verify(token, JWT_SECRET);
+    next();
+  } catch {
+    return res.status(401).json({ error: 'Invalid or expired token' });
+  }
+}
+
+function sanitizeUser(u) {
+  return {
+    id: u.id,
+    name: u.name,
+    email: u.email,
+    phone: u.phone,
+    role: u.role,
+    business_name: u.business_name,
+    city: u.city,
+    pincode: u.pincode,
+    state: u.state || '',
+    address: u.address || '',
+    capacity_mta: u.capacity_mta || 0,
+    lat: u.lat ?? null,
+    lng: u.lng ?? null,
+    auth_license: u.auth_license || '',
+    materials_accepted: u.materials_accepted,
+    verified_status: u.verified_status,
+    is_active: Boolean(u.is_active),
+    created_at: u.created_at,
+  };
+}
+
+// Health check
+app.get('/api/health', async (_req, res) => {
+  try {
+    await db.execute('SELECT 1');
+    res.json({ ok: true, database: process.env.TURSO_DATABASE_URL || 'file:kabadiwala.db' });
+  } catch (err) {
+    res.status(500).json({ ok: false, error: err.message });
+  }
+});
+
+// Auth routes
+async function geocodeIndiaLocation({ address = '', city = '', state = '', pincode = '' }) {
+  const parts = [address, city, state, pincode].map((s) => String(s || '').trim()).filter(Boolean);
+  if (parts.length === 0) return null;
+  const queries = [parts.join(', '), [city, state, pincode].filter(Boolean).join(', '), pincode || city].filter(Boolean);
+  for (const q of queries) {
+    try {
+      const url = `https://nominatim.openstreetmap.org/search?format=json&countrycodes=in&limit=1&q=${encodeURIComponent(q)}`;
+      const res = await fetch(url, {
+        headers: { 'User-Agent': 'KabadiwalaConnect/1.0' },
+        signal: AbortSignal.timeout(5000),
+      });
+      if (!res.ok) continue;
+      const data = await res.json();
+      if (Array.isArray(data) && data.length > 0) {
+        return { lat: parseFloat(data[0].lat), lng: parseFloat(data[0].lon) };
+      }
+    } catch {
+      // try next fallback query
+    }
+  }
+  return null;
+}
+
+app.post('/api/auth/register', async (req, res) => {
+  try {
+    const {
+      name,
+      email,
+      phone = '',
+      password,
+      role = 'collector',
+      business_name = '',
+      city = 'Bengaluru',
+      pincode = '560038',
+      state = '',
+      address = '',
+      capacity_mta = 0,
+      lat = null,
+      lng = null,
+      auth_license = '',
+      materials_accepted = '',
+    } = req.body;
+    if (!name || !email || !password) {
+      return res.status(400).json({ error: 'Name, email, and password are required.' });
+    }
+    if (String(role).toLowerCase() === 'admin') {
+      return res.status(403).json({ error: 'Admin registration is disabled.' });
+    }
+    const existing = await db.execute({ sql: 'SELECT id FROM users WHERE email = ?', args: [email.toLowerCase()] });
+    if (existing.rows.length > 0) {
+      return res.status(409).json({ error: 'An account with this email already exists.' });
+    }
+    const hash = bcrypt.hashSync(password, 10);
+    const verifiedStatus = 'verified';
+    let finalLat = lat != null && lat !== '' ? Number(lat) : null;
+    let finalLng = lng != null && lng !== '' ? Number(lng) : null;
+    if ((finalLat == null || finalLng == null) && (role === 'recycler' || address || city || pincode)) {
+      const geo = await geocodeIndiaLocation({ address, city, state, pincode });
+      if (geo) {
+        finalLat = geo.lat;
+        finalLng = geo.lng;
+      }
+    }
+    const result = await db.execute({
+      sql: `INSERT INTO users (name, email, phone, password_hash, role, business_name, city, pincode, state, address, capacity_mta, lat, lng, auth_license, materials_accepted, verified_status)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      args: [name, email.toLowerCase(), phone, hash, role, business_name, city, pincode, state, address, Number(capacity_mta) || 0, finalLat, finalLng, auth_license, materials_accepted, verifiedStatus],
+    });
+    const created = await db.execute({ sql: 'SELECT * FROM users WHERE id = ?', args: [Number(result.lastInsertRowid)] });
+    const user = sanitizeUser(created.rows[0]);
+    await db.execute({
+      sql: `INSERT INTO audit_logs (actor_email, action, target_type, target_id, details) VALUES (?, 'REGISTER_USER', 'user', ?, ?)`,
+      args: [user.email, String(user.id), `Registered as ${role}`],
+    });
+    res.status(201).json({ user, token: signToken(user) });
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
+});
+
+app.post('/api/auth/login', async (req, res) => {
+  try {
+    const identifier = String(req.body?.email || '').trim();
+    const password = String(req.body?.password || '');
+
+    const adminId = String(process.env.ADMIN_ID || '').trim();
+    const adminPassword = String(process.env.ADMIN_PASSWORD || '').trim();
+
+    if (adminId && adminPassword && identifier.toLowerCase() === adminId.toLowerCase()) {
+      if (password !== adminPassword) {
+        return res.status(401).json({ error: 'Invalid Admin ID or password.' });
+      }
+      const adminRes = await db.execute("SELECT * FROM users WHERE role = 'admin' LIMIT 1");
+      if (adminRes.rows.length === 0) {
+        return res.status(403).json({ error: 'Admin account not found.' });
+      }
+      const adminUser = sanitizeUser(adminRes.rows[0]);
+      return res.json({ user: adminUser, token: signToken(adminUser) });
+    }
+
+    const found = await db.execute({ sql: 'SELECT * FROM users WHERE email = ?', args: [identifier.toLowerCase()] });
+    if (found.rows.length === 0) {
+      return res.status(401).json({ error: 'Invalid email or password.' });
+    }
+    const row = found.rows[0];
+    if (row.role === 'admin') {
+      return res.status(401).json({ error: 'Admin login requires your private Admin ID number.' });
+    }
+    if (!bcrypt.compareSync(password, row.password_hash)) {
+      return res.status(401).json({ error: 'Invalid email or password.' });
+    }
+    if (!row.is_active) {
+      return res.status(403).json({ error: 'This account has been suspended.' });
+    }
+    const user = sanitizeUser(row);
+    res.json({ user, token: signToken(user) });
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
+});
+
+// Real Gmail / Free OTP Email Verification
+const otpStore = new Map();
+let etherealAccountPromise = null;
+
+app.post('/api/auth/send-otp', async (req, res) => {
+  try {
+    const email = (req.body?.email || '').trim().toLowerCase();
+    const name = (req.body?.name || 'User').trim();
+    if (!email || !email.includes('@')) {
+      return res.status(400).json({ error: 'Valid email address is required.' });
+    }
+
+    const code = String(Math.floor(100000 + Math.random() * 900000));
+    otpStore.set(email, { code, expiresAt: Date.now() + 10 * 60 * 1000 });
+
+    const gmailUser = (process.env.GMAIL_USER || '').trim();
+    const gmailPass = (process.env.GMAIL_APP_PASSWORD || '').trim();
+
+    const mailOptions = {
+      from: gmailUser ? `"Kabadiwala Connect" <${gmailUser}>` : '"Kabadiwala Connect" <no-reply@kabadiwalaconnect.in>',
+      to: email,
+      subject: `${code} is your Kabadiwala Connect verification code`,
+      text: `Hi ${name},\n\nYour Kabadiwala Connect verification OTP is: ${code}\n\nThis code expires in 10 minutes.\n`,
+      html: `
+        <div style="font-family: 'Segoe UI', Arial, sans-serif; max-width: 480px; margin: 0 auto; padding: 24px; border: 1px solid #E5E7EB; border-radius: 16px;">
+          <h2 style="color: #6C47FF; margin: 0 0 8px;">Kabadiwala Connect</h2>
+          <p style="color: #374151; font-size: 14px;">Hi ${name},</p>
+          <p style="color: #374151; font-size: 14px;">Use this 6-digit verification code to verify your email address:</p>
+          <div style="background: #F5F3FF; border: 1px solid #DDD6FE; border-radius: 12px; padding: 16px; text-align: center; font-size: 28px; font-weight: 800; letter-spacing: 6px; color: #111827; margin: 16px 0;">
+            ${code}
+          </div>
+          <p style="color: #6B7280; font-size: 12px;">This code expires in 10 minutes.</p>
+        </div>
+      `,
+    };
+
+    if (gmailUser && gmailPass) {
+      const transporter = nodemailer.createTransport({
+        service: 'gmail',
+        auth: { user: gmailUser, pass: gmailPass },
+      });
+      await transporter.sendMail(mailOptions);
+      return res.json({ ok: true, mode: 'gmail', message: `Verification code sent to ${email}` });
+    }
+
+    return res.status(503).json({
+      error: 'Gmail SMTP is not configured on the server. Add GMAIL_USER and GMAIL_APP_PASSWORD in .env to send real OTP emails.',
+    });
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
+});
+
+app.post('/api/auth/verify-otp', async (req, res) => {
+  const email = (req.body?.email || '').trim().toLowerCase();
+  const code = String(req.body?.code || '').trim();
+  const record = otpStore.get(email);
+  if (!record) {
+    return res.status(400).json({ error: 'No OTP requested for this email. Click Resend code.' });
+  }
+  if (Date.now() > record.expiresAt) {
+    otpStore.delete(email);
+    return res.status(400).json({ error: 'OTP expired. Please click Resend code.' });
+  }
+  if (record.code !== code) {
+    return res.status(400).json({ error: 'Invalid verification code. Please check and try again.' });
+  }
+  otpStore.delete(email);
+  res.json({ ok: true, verified: true });
+});
+
+app.get('/api/auth/me', authMiddleware, async (req, res) => {
+  const found = await db.execute({ sql: 'SELECT * FROM users WHERE id = ?', args: [req.user.id] });
+  if (found.rows.length === 0) return res.status(404).json({ error: 'User not found' });
+  res.json({ user: sanitizeUser(found.rows[0]) });
+});
+
+app.put('/api/auth/profile', authMiddleware, async (req, res) => {
+  const { name, phone, business_name, city, pincode, state, address, capacity_mta, lat, lng, auth_license, verified_status, materials_accepted } = req.body;
+  let finalLat = lat != null && lat !== '' ? Number(lat) : null;
+  let finalLng = lng != null && lng !== '' ? Number(lng) : null;
+  if ((finalLat == null || finalLng == null) && (address || city || pincode || state)) {
+    const geo = await geocodeIndiaLocation({ address, city, state, pincode });
+    if (geo) {
+      finalLat = geo.lat;
+      finalLng = geo.lng;
+    }
+  }
+  await db.execute({
+    sql: `UPDATE users SET name = COALESCE(?, name), phone = COALESCE(?, phone),
+          business_name = COALESCE(?, business_name), city = COALESCE(?, city),
+          pincode = COALESCE(?, pincode), state = COALESCE(?, state),
+          address = COALESCE(?, address), capacity_mta = COALESCE(?, capacity_mta),
+          lat = COALESCE(?, lat), lng = COALESCE(?, lng),
+          auth_license = COALESCE(?, auth_license), verified_status = COALESCE(?, verified_status),
+          materials_accepted = COALESCE(?, materials_accepted)
+          WHERE id = ?`,
+    args: [
+      name ?? null,
+      phone ?? null,
+      business_name ?? null,
+      city ?? null,
+      pincode ?? null,
+      state ?? null,
+      address ?? null,
+      capacity_mta ?? null,
+      finalLat,
+      finalLng,
+      auth_license ?? null,
+      verified_status ?? null,
+      materials_accepted ?? null,
+      req.user.id,
+    ],
+  });
+  const updated = await db.execute({ sql: 'SELECT * FROM users WHERE id = ?', args: [req.user.id] });
+  res.json({ user: sanitizeUser(updated.rows[0]) });
+});
+
+app.delete('/api/auth/account', authMiddleware, async (req, res) => {
+  try {
+    const uid = req.user.id;
+    await db.execute({ sql: 'DELETE FROM listing_messages WHERE sender_id = ?', args: [uid] });
+    await db.execute({ sql: 'DELETE FROM waste_offers WHERE buyer_id = ?', args: [uid] });
+    await db.execute({ sql: 'DELETE FROM waste_listings WHERE poster_id = ?', args: [uid] });
+    await db.execute({ sql: 'DELETE FROM users WHERE id = ?', args: [uid] });
+    await db.execute({
+      sql: `INSERT INTO audit_logs (actor_email, action, target_type, target_id, details) VALUES (?, 'DELETE_ACCOUNT', 'user', ?, ?)`,
+      args: [req.user.email, String(uid), `Account deleted by user (${req.user.role})`],
+    });
+    res.json({ ok: true });
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
+});
+
+// Live Market Benchmarks (free Yahoo Finance Chart API, always fresh with 15s burst dedupe)
+const MARKET_CACHE_TTL_MS = 15 * 1000;
+const marketCacheByKey = new Map();
+
+const RANGE_LABELS = {
+  '1d': 'Previous Close',
+  '5d': '5 Days Ago',
+  '1mo': '1 Month Ago',
+  '3mo': '3 Months Ago',
+  '1y': '1 Year Ago',
+};
+
+const MATERIAL_MARKET_MAP = {
+  'copper-wire': { symbol: 'HG=F', name: 'COMEX Copper' },
+  aluminium: { symbol: 'ALI=F', name: 'LME Aluminium' },
+  'circuit-boards': { symbol: 'SI=F', name: 'COMEX Silver (PCB)' },
+  'brass-steel': { symbol: 'HG=F', name: 'Copper & Alloy Index' },
+  'pet-plastic': { symbol: 'CL=F', name: 'Polymer / Crude Index' },
+  appliances: { symbol: 'ALI=F', name: 'Metal & Appliance Index' },
+  batteries: { symbol: 'SI=F', name: 'E-Waste & Battery Index' },
+  'cardboard-paper': { symbol: 'INR=X', name: 'Domestic Paper / FX' },
+};
+
+async function fetchYahooQuote(symbol, range = '1d', compareDate = '') {
+  const fetchRange = compareDate ? '1y' : range === '1d' ? '5d' : range;
+  const url = `https://query1.finance.yahoo.com/v8/finance/chart/${encodeURIComponent(symbol)}?interval=1d&range=${encodeURIComponent(fetchRange)}`;
+  const res = await fetch(url, {
+    headers: { 'User-Agent': 'Mozilla/5.0' },
+    signal: AbortSignal.timeout(7000),
+  });
+  if (!res.ok) throw new Error(`HTTP ${res.status}`);
+  const data = await res.json();
+  const result = data?.chart?.result?.[0];
+  const meta = result?.meta;
+  if (!meta || meta.regularMarketPrice == null) throw new Error('Missing quote');
+
+  const price = Number(meta.regularMarketPrice);
+  const timestamps = result?.timestamp || [];
+  const closes = result?.indicators?.quote?.[0]?.close || [];
+
+  // Always compute today's daily change vs the most recent prior trading day's close
+  let yesterdayClose = Number(meta.chartPreviousClose || price);
+  let validClosesCount = 0;
+  for (let i = closes.length - 1; i >= 0; i--) {
+    if (closes[i] != null) {
+      validClosesCount++;
+      if (validClosesCount === 2) {
+        yesterdayClose = Number(closes[i]);
+        break;
+      }
+    }
+  }
+  const dailyChangePct = yesterdayClose ? Number((((price - yesterdayClose) / yesterdayClose) * 100).toFixed(2)) : 0;
+
+  let comparePrice = yesterdayClose;
+  let actualCompareDate = null;
+
+  if (compareDate && timestamps.length > 0) {
+    const targetTs = Math.floor(new Date(`${compareDate}T23:59:59Z`).getTime() / 1000);
+    let bestIdx = -1;
+    for (let i = 0; i < timestamps.length; i++) {
+      if (closes[i] != null && timestamps[i] <= targetTs) {
+        bestIdx = i;
+      }
+    }
+    if (bestIdx === -1) {
+      bestIdx = closes.findIndex((c) => c != null);
+    }
+    if (bestIdx !== -1 && closes[bestIdx] != null) {
+      comparePrice = Number(closes[bestIdx]);
+      actualCompareDate = new Date(timestamps[bestIdx] * 1000).toISOString().slice(0, 10);
+    }
+  } else if (range !== '1d' && timestamps.length > 0) {
+    const firstIdx = closes.findIndex((c) => c != null);
+    if (firstIdx !== -1) {
+      comparePrice = Number(closes[firstIdx]);
+      actualCompareDate = new Date(timestamps[firstIdx] * 1000).toISOString().slice(0, 10);
+    }
+  } else if (timestamps.length >= 2) {
+    // 1d: use second-to-last valid close or chartPreviousClose
+    for (let i = timestamps.length - 2; i >= 0; i--) {
+      if (closes[i] != null) {
+        comparePrice = Number(closes[i]);
+        actualCompareDate = new Date(timestamps[i] * 1000).toISOString().slice(0, 10);
+        break;
+      }
+    }
+  }
+
+  const changePercent = comparePrice ? Number((((price - comparePrice) / comparePrice) * 100).toFixed(2)) : 0;
+  return {
+    symbol,
+    price,
+    prevClose: comparePrice,
+    dailyChangePct,
+    changePercent,
+    compareDate: actualCompareDate,
+    currency: meta.currency || 'USD',
+  };
+}
+
+async function getLiveMarketBenchmarks({ range = '1d', compareDate = '', forceRefresh = false } = {}) {
+  const validRange = RANGE_LABELS[range] ? range : '1d';
+  const cacheKey = `${validRange}|${compareDate}`;
+  const now = Date.now();
+  const cached = marketCacheByKey.get(cacheKey);
+  if (!forceRefresh && cached && now - cached.fetchedAt < MARKET_CACHE_TTL_MS) {
+    return cached;
+  }
+
+  const symbols = ['INR=X', 'HG=F', 'ALI=F', 'SI=F', 'CL=F'];
+  const results = await Promise.allSettled(symbols.map((s) => fetchYahooQuote(s, validRange, compareDate)));
+  const quotes = {};
+  for (let i = 0; i < symbols.length; i++) {
+    if (results[i].status === 'fulfilled') {
+      quotes[symbols[i]] = results[i].value;
+    }
+  }
+  const entry = {
+    fetchedAt: now,
+    quotes,
+    usdInr: quotes['INR=X']?.price || cached?.usdInr || 85.0,
+    range: validRange,
+    compareDate: compareDate || null,
+  };
+  if (Object.keys(quotes).length > 0) {
+    marketCacheByKey.set(cacheKey, entry);
+  }
+  return Object.keys(quotes).length > 0 ? entry : cached || entry;
+}
+
+// Public Materials & Recyclers
+app.get('/api/materials', async (req, res) => {
+  const forceRefresh = req.query.refresh === '1';
+  const range = RANGE_LABELS[req.query.range] ? req.query.range : '1d';
+  const compareDate = /^\d{4}-\d{2}-\d{2}$/.test(req.query.compareDate || '') ? req.query.compareDate : '';
+
+  const [result, market] = await Promise.all([
+    db.execute('SELECT * FROM materials WHERE is_active = 1 ORDER BY id ASC'),
+    getLiveMarketBenchmarks({ range, compareDate, forceRefresh }).catch(() => ({ quotes: {}, usdInr: 85.0 })),
+  ]);
+
+  const quotes = market?.quotes || {};
+  const usdInr = market?.usdInr || 85.0;
+  const materials = result.rows.map((m) => {
+    const mapping = MATERIAL_MARKET_MAP[m.slug];
+    const quote = mapping ? quotes[mapping.symbol] : null;
+    const dailyFactor = quote ? 1 + quote.dailyChangePct / 100 : 1;
+    const liveMin = quote ? Math.max(1, Math.round(m.min_price * dailyFactor)) : m.min_price;
+    const liveMax = quote ? Math.max(1, Math.round(m.max_price * dailyFactor)) : m.max_price;
+
+    const changePercent = quote ? quote.changePercent : 0;
+    const rangeFactor = 1 + changePercent / 100;
+    const prevMin = quote && rangeFactor > 0 ? Math.max(1, Math.round(liveMin / rangeFactor)) : liveMin;
+    const prevMax = quote && rangeFactor > 0 ? Math.max(1, Math.round(liveMax / rangeFactor)) : liveMax;
+    const diffMin = liveMin - prevMin;
+    const diffMax = liveMax - prevMax;
+    const trend = changePercent > 0.05 ? 'up' : changePercent < -0.05 ? 'down' : 'flat';
+
+    let marketDisplay = null;
+    if (quote) {
+      if (mapping.symbol === 'HG=F') {
+        const spotInrKg = Math.round(quote.price * 2.20462 * usdInr);
+        marketDisplay = `$${quote.price.toFixed(2)}/lb · ₹${spotInrKg.toLocaleString('en-IN')}/kg spot`;
+      } else if (mapping.symbol === 'ALI=F') {
+        const spotInrKg = Math.round((quote.price / 1000) * usdInr);
+        marketDisplay = `$${Math.round(quote.price).toLocaleString('en-US')}/t · ₹${spotInrKg.toLocaleString('en-IN')}/kg spot`;
+      } else if (mapping.symbol === 'SI=F') {
+        marketDisplay = `$${quote.price.toFixed(2)}/oz silver spot`;
+      } else if (mapping.symbol === 'CL=F') {
+        marketDisplay = `$${quote.price.toFixed(2)}/bbl crude`;
+      } else if (mapping.symbol === 'INR=X') {
+        marketDisplay = `₹${quote.price.toFixed(2)} / USD`;
+      }
+    }
+
+    return {
+      ...m,
+      base_min_price: m.min_price,
+      base_max_price: m.max_price,
+      min_price: liveMin,
+      max_price: liveMax,
+      prev_min_price: prevMin,
+      prev_max_price: prevMax,
+      diff_min: diffMin,
+      diff_max: diffMax,
+      change_percent: changePercent,
+      trend,
+      compare_date: quote?.compareDate || null,
+      compare_label: compareDate ? `vs ${quote?.compareDate || compareDate}` : `vs ${RANGE_LABELS[range]}`,
+      market_symbol: mapping?.symbol || null,
+      market_name: mapping?.name || 'Local Market',
+      market_price: quote?.price || null,
+      market_prev_price: quote?.prevClose || null,
+      market_currency: quote?.currency || 'USD',
+      market_display: marketDisplay,
+    };
+  });
+
+  res.json({
+    materials,
+    market_meta: {
+      live: Object.keys(quotes).length > 0,
+      source: 'Yahoo Finance Commodity & FX Feed',
+      range,
+      compare_date: compareDate || null,
+      usd_inr: market?.usdInr || null,
+      updated_at: market?.fetchedAt ? new Date(market.fetchedAt).toISOString() : null,
+    },
+  });
+});
+
+app.post('/api/materials', authMiddleware, async (req, res) => {
+  if (req.user.role !== 'admin') return res.status(403).json({ error: 'Admin only' });
+  const { slug, name, category, min_price, max_price, unit = 'kg', co2_per_kg = 1.6, description = '', icon_name = 'recycle' } = req.body;
+  const result = await db.execute({
+    sql: `INSERT INTO materials (slug, name, category, min_price, max_price, unit, co2_per_kg, description, icon_name)
+          VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+    args: [slug, name, category, Number(min_price), Number(max_price), unit, Number(co2_per_kg), description, icon_name],
+  });
+  await db.execute({
+    sql: `INSERT INTO audit_logs (actor_email, action, target_type, target_id, details) VALUES (?, 'CREATE_MATERIAL', 'material', ?, ?)`,
+    args: [req.user.email, String(result.lastInsertRowid), `Added ${name} (₹${min_price}-₹${max_price}/${unit})`],
+  });
+  const created = await db.execute({ sql: 'SELECT * FROM materials WHERE id = ?', args: [Number(result.lastInsertRowid)] });
+  res.status(201).json({ material: created.rows[0] });
+});
+
+app.put('/api/materials/:id', authMiddleware, async (req, res) => {
+  if (req.user.role !== 'admin') return res.status(403).json({ error: 'Admin only' });
+  const { min_price, max_price, is_active } = req.body;
+  await db.execute({
+    sql: `UPDATE materials SET min_price = COALESCE(?, min_price), max_price = COALESCE(?, max_price),
+          is_active = COALESCE(?, is_active) WHERE id = ?`,
+    args: [min_price ?? null, max_price ?? null, is_active ?? null, Number(req.params.id)],
+  });
+  await db.execute({
+    sql: `INSERT INTO audit_logs (actor_email, action, target_type, target_id, details) VALUES (?, 'UPDATE_MATERIAL_RATE', 'material', ?, ?)`,
+    args: [req.user.email, req.params.id, `Updated rate to ₹${min_price}-₹${max_price}`],
+  });
+  const updated = await db.execute({ sql: 'SELECT * FROM materials WHERE id = ?', args: [Number(req.params.id)] });
+  res.json({ material: updated.rows[0] });
+});
+
+app.get('/api/recyclers', async (req, res) => {
+  const { city, state, material } = req.query;
+  const result = await db.execute(
+    `SELECT * FROM users
+     WHERE role = 'recycler' AND is_active = 1
+     ORDER BY CASE
+       WHEN email NOT LIKE 'spcb-rec-%' AND id > 7 THEN 0
+       WHEN capacity_mta > 0 THEN 1
+       ELSE 2
+     END, id DESC`
+  );
+  let recyclers = result.rows.map(sanitizeUser);
+  if (state) {
+    recyclers = recyclers.filter(r => (r.state || '').toLowerCase() === state.toLowerCase());
+  }
+  if (city) {
+    const q = city.toLowerCase();
+    recyclers = recyclers.filter(r =>
+      (r.city || '').toLowerCase().includes(q) ||
+      (r.pincode || '').includes(city) ||
+      (r.state || '').toLowerCase().includes(q) ||
+      (r.address || '').toLowerCase().includes(q) ||
+      (r.business_name || '').toLowerCase().includes(q)
+    );
+  }
+  if (material) {
+    recyclers = recyclers.filter(r => (r.materials_accepted || '').toLowerCase().includes(material.toLowerCase()));
+  }
+  res.json({ recyclers });
+});
+
+// Pickups
+app.get('/api/pickups', authMiddleware, async (req, res) => {
+  let result;
+  if (req.user.role === 'admin') {
+    result = await db.execute(`
+      SELECT p.*, u.name as seller_name, u.email as seller_email, u.phone as seller_phone,
+             r.business_name as recycler_name
+      FROM pickups p
+      LEFT JOIN users u ON p.seller_id = u.id
+      LEFT JOIN users r ON p.recycler_id = r.id
+      ORDER BY p.id DESC
+    `);
+  } else if (req.user.role === 'recycler') {
+    result = await db.execute({
+      sql: `SELECT p.*, u.name as seller_name, u.email as seller_email, u.phone as seller_phone,
+                   r.business_name as recycler_name
+            FROM pickups p
+            LEFT JOIN users u ON p.seller_id = u.id
+            LEFT JOIN users r ON p.recycler_id = r.id
+            WHERE p.recycler_id = ? OR p.recycler_id IS NULL
+            ORDER BY p.id DESC`,
+      args: [req.user.id],
+    });
+  } else {
+    result = await db.execute({
+      sql: `SELECT p.*, u.name as seller_name, u.email as seller_email,
+                   r.business_name as recycler_name
+            FROM pickups p
+            LEFT JOIN users u ON p.seller_id = u.id
+            LEFT JOIN users r ON p.recycler_id = r.id
+            WHERE p.seller_id = ?
+            ORDER BY p.id DESC`,
+      args: [req.user.id],
+    });
+  }
+  res.json({ pickups: result.rows });
+});
+
+app.post('/api/pickups', authMiddleware, async (req, res) => {
+  try {
+    const { material_id, recycler_id = null, estimated_weight_kg, pickup_address, pincode = '560038', scheduled_date, scheduled_slot = '10:00 AM - 12:00 PM', payout_method = 'UPI', notes = '' } = req.body;
+    const matRes = await db.execute({ sql: 'SELECT * FROM materials WHERE id = ?', args: [Number(material_id)] });
+    if (matRes.rows.length === 0) return res.status(404).json({ error: 'Material not found' });
+    const mat = matRes.rows[0];
+    const weight = Math.max(0.5, Number(estimated_weight_kg) || 1);
+    const estMin = Math.round(mat.min_price * weight);
+    const estMax = Math.round(mat.max_price * weight);
+    const code = `KC-PK-${Math.floor(1000 + Math.random() * 9000)}`;
+
+    const insertRes = await db.execute({
+      sql: `INSERT INTO pickups (code, seller_id, recycler_id, material_id, material_name, estimated_weight_kg, estimated_min, estimated_max, payout_method, pickup_address, pincode, scheduled_date, scheduled_slot, status, notes)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'requested', ?)`,
+      args: [code, req.user.id, recycler_id ? Number(recycler_id) : null, mat.id, mat.name, weight, estMin, estMax, payout_method, pickup_address, pincode, scheduled_date || new Date().toISOString().slice(0, 10), scheduled_slot, notes],
+    });
+
+    await db.execute({
+      sql: `INSERT INTO audit_logs (actor_email, action, target_type, target_id, details) VALUES (?, 'CREATE_PICKUP', 'pickup', ?, ?)`,
+      args: [req.user.email, code, `${weight} ${mat.unit} of ${mat.name}`],
+    });
+
+    const created = await db.execute({ sql: 'SELECT * FROM pickups WHERE id = ?', args: [Number(insertRes.lastInsertRowid)] });
+    res.status(201).json({ pickup: created.rows[0] });
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
+});
+
+app.patch('/api/pickups/:id', authMiddleware, async (req, res) => {
+  try {
+    const { status, quoted_amount, actual_weight_kg, final_payout, notes } = req.body;
+    const id = Number(req.params.id);
+    const existing = await db.execute({ sql: 'SELECT * FROM pickups WHERE id = ?', args: [id] });
+    if (existing.rows.length === 0) return res.status(404).json({ error: 'Pickup not found' });
+
+    const current = existing.rows[0];
+    await db.execute({
+      sql: `UPDATE pickups SET
+              status = COALESCE(?, status),
+              quoted_amount = COALESCE(?, quoted_amount),
+              actual_weight_kg = COALESCE(?, actual_weight_kg),
+              final_payout = COALESCE(?, final_payout),
+              recycler_id = COALESCE(recycler_id, ?),
+              notes = COALESCE(?, notes),
+              updated_at = datetime('now')
+            WHERE id = ?`,
+      args: [
+        status ?? null,
+        quoted_amount !== undefined ? Number(quoted_amount) : null,
+        actual_weight_kg !== undefined ? Number(actual_weight_kg) : null,
+        final_payout !== undefined ? Number(final_payout) : null,
+        req.user.role === 'recycler' ? req.user.id : null,
+        notes ?? null,
+        id,
+      ],
+    });
+
+    await db.execute({
+      sql: `INSERT INTO audit_logs (actor_email, action, target_type, target_id, details) VALUES (?, 'UPDATE_PICKUP', 'pickup', ?, ?)`,
+      args: [req.user.email, current.code, `Status -> ${status || current.status}`],
+    });
+
+    const updated = await db.execute({ sql: 'SELECT * FROM pickups WHERE id = ?', args: [id] });
+    res.json({ pickup: updated.rows[0] });
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
+});
+
+// Admin endpoints
+app.get('/api/admin/overview', authMiddleware, async (req, res) => {
+  if (req.user.role !== 'admin') return res.status(403).json({ error: 'Admin only' });
+  const usersRes = await db.execute('SELECT * FROM users ORDER BY id DESC');
+  const pickupsRes = await db.execute(`
+    SELECT p.*, u.name as seller_name, r.business_name as recycler_name
+    FROM pickups p
+    LEFT JOIN users u ON p.seller_id = u.id
+    LEFT JOIN users r ON p.recycler_id = r.id
+    ORDER BY p.id DESC
+  `);
+  const disputesRes = await db.execute('SELECT * FROM disputes ORDER BY id DESC');
+  const auditRes = await db.execute('SELECT * FROM audit_logs ORDER BY id DESC LIMIT 50');
+
+  res.json({
+    users: usersRes.rows.map(sanitizeUser),
+    pickups: pickupsRes.rows,
+    disputes: disputesRes.rows,
+    audit_logs: auditRes.rows,
+  });
+});
+
+app.patch('/api/admin/users/:id', authMiddleware, async (req, res) => {
+  if (req.user.role !== 'admin') return res.status(403).json({ error: 'Admin only' });
+  const { verified_status, is_active } = req.body;
+  const id = Number(req.params.id);
+  await db.execute({
+    sql: `UPDATE users SET verified_status = COALESCE(?, verified_status), is_active = COALESCE(?, is_active) WHERE id = ?`,
+    args: [verified_status ?? null, is_active !== undefined ? (is_active ? 1 : 0) : null, id],
+  });
+  await db.execute({
+    sql: `INSERT INTO audit_logs (actor_email, action, target_type, target_id, details) VALUES (?, 'ADMIN_USER_UPDATE', 'user', ?, ?)`,
+    args: [req.user.email, String(id), `verified_status=${verified_status}, is_active=${is_active}`],
+  });
+  const updated = await db.execute({ sql: 'SELECT * FROM users WHERE id = ?', args: [id] });
+  res.json({ user: sanitizeUser(updated.rows[0]) });
+});
+
+app.patch('/api/admin/disputes/:id', authMiddleware, async (req, res) => {
+  if (req.user.role !== 'admin') return res.status(403).json({ error: 'Admin only' });
+  const { status, resolution_note } = req.body;
+  const id = Number(req.params.id);
+  await db.execute({
+    sql: `UPDATE disputes SET status = COALESCE(?, status), resolution_note = COALESCE(?, resolution_note) WHERE id = ?`,
+    args: [status ?? null, resolution_note ?? null, id],
+  });
+  await db.execute({
+    sql: `INSERT INTO audit_logs (actor_email, action, target_type, target_id, details) VALUES (?, 'RESOLVE_DISPUTE', 'dispute', ?, ?)`,
+    args: [req.user.email, String(id), resolution_note || 'Dispute updated'],
+  });
+  const updated = await db.execute({ sql: 'SELECT * FROM disputes WHERE id = ?', args: [id] });
+  res.json({ dispute: updated.rows[0] });
+});
+
+app.post('/api/disputes', authMiddleware, async (req, res) => {
+  try {
+    const { pickup_id, pickup_code, reason } = req.body;
+    if (!pickup_code || !reason) {
+      return res.status(400).json({ error: 'Pickup code and reason are required.' });
+    }
+    const result = await db.execute({
+      sql: `INSERT INTO disputes (pickup_id, pickup_code, raised_by_name, reason, status)
+            VALUES (?, ?, ?, ?, 'open')`,
+      args: [Number(pickup_id) || 0, pickup_code, req.user.name, reason],
+    });
+    await db.execute({
+      sql: `INSERT INTO audit_logs (actor_email, action, target_type, target_id, details) VALUES (?, 'RAISE_DISPUTE', 'dispute', ?, ?)`,
+      args: [req.user.email, pickup_code, reason],
+    });
+    const created = await db.execute({ sql: 'SELECT * FROM disputes WHERE id = ?', args: [Number(result.lastInsertRowid)] });
+    res.status(201).json({ dispute: created.rows[0] });
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
+});
+
+// Open Waste Marketplace Listings
+app.get('/api/listings', async (_req, res) => {
+  try {
+    const listingsRes = await db.execute('SELECT * FROM waste_listings ORDER BY id DESC');
+    const offersRes = await db.execute('SELECT * FROM waste_offers ORDER BY id DESC');
+    const offersByListing = {};
+    for (const o of offersRes.rows) {
+      if (!offersByListing[o.listing_id]) offersByListing[o.listing_id] = [];
+      offersByListing[o.listing_id].push(o);
+    }
+    const listings = listingsRes.rows.map((l) => ({
+      ...l,
+      offers: offersByListing[l.id] || [],
+    }));
+    res.json({ listings });
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
+});
+
+app.post('/api/listings', authMiddleware, async (req, res) => {
+  try {
+    const {
+      title,
+      material_category,
+      weight_kg,
+      unit = 'kg',
+      asking_price = 0,
+      listing_type = 'sell',
+      city = 'Bengaluru',
+      pincode = '560038',
+      area = 'Indiranagar',
+      description = '',
+      photo_data = '',
+    } = req.body;
+    if (!title || !material_category || !weight_kg) {
+      return res.status(400).json({ error: 'Title, material category, and weight are required.' });
+    }
+    const code = `KC-WL-${Math.floor(2000 + Math.random() * 8000)}`;
+    const priceVal = listing_type === 'free' ? 0 : Math.max(0, Number(asking_price) || 0);
+
+    const result = await db.execute({
+      sql: `INSERT INTO waste_listings (code, poster_id, poster_name, poster_role, title, material_category, weight_kg, unit, asking_price, listing_type, city, pincode, area, description, photo_data, status)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'open')`,
+      args: [
+        code,
+        req.user.id,
+        req.user.name,
+        req.user.role,
+        title,
+        material_category,
+        Number(weight_kg),
+        unit,
+        priceVal,
+        listing_type,
+        city,
+        pincode,
+        area,
+        description,
+        photo_data,
+      ],
+    });
+
+    await db.execute({
+      sql: `INSERT INTO audit_logs (actor_email, action, target_type, target_id, details) VALUES (?, 'POST_WASTE_LISTING', 'listing', ?, ?)`,
+      args: [req.user.email, code, `${title} (${weight_kg} ${unit})`],
+    });
+
+    const created = await db.execute({ sql: 'SELECT * FROM waste_listings WHERE id = ?', args: [Number(result.lastInsertRowid)] });
+    res.status(201).json({ listing: { ...created.rows[0], offers: [] } });
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
+});
+
+app.post('/api/listings/:id/interest', authMiddleware, async (req, res) => {
+  try {
+    const listingId = Number(req.params.id);
+    const { offer_price = 0, pickup_time = 'Tomorrow, 10:00 AM - 12:00 PM', message = '' } = req.body;
+    const found = await db.execute({ sql: 'SELECT * FROM waste_listings WHERE id = ?', args: [listingId] });
+    if (found.rows.length === 0) return res.status(404).json({ error: 'Listing not found' });
+
+    const result = await db.execute({
+      sql: `INSERT INTO waste_offers (listing_id, buyer_id, buyer_name, buyer_role, offer_price, pickup_time, message, status)
+            VALUES (?, ?, ?, ?, ?, ?, ?, 'pending')`,
+      args: [listingId, req.user.id, req.user.name, req.user.role, Number(offer_price), pickup_time, message],
+    });
+
+    await db.execute({
+      sql: `INSERT INTO audit_logs (actor_email, action, target_type, target_id, details) VALUES (?, 'INTEREST_OFFER', 'listing', ?, ?)`,
+      args: [req.user.email, found.rows[0].code, `Offer ₹${offer_price} by ${req.user.name}`],
+    });
+
+    const created = await db.execute({ sql: 'SELECT * FROM waste_offers WHERE id = ?', args: [Number(result.lastInsertRowid)] });
+    res.status(201).json({ offer: created.rows[0] });
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
+});
+
+app.patch('/api/listings/:id/accept-offer', authMiddleware, async (req, res) => {
+  try {
+    const listingId = Number(req.params.id);
+    const { offer_id } = req.body;
+    const offerRes = await db.execute({ sql: 'SELECT * FROM waste_offers WHERE id = ? AND listing_id = ?', args: [Number(offer_id), listingId] });
+    if (offerRes.rows.length === 0) return res.status(404).json({ error: 'Offer not found' });
+    const offer = offerRes.rows[0];
+
+    await db.execute({ sql: "UPDATE waste_offers SET status = 'declined' WHERE listing_id = ?", args: [listingId] });
+    await db.execute({ sql: "UPDATE waste_offers SET status = 'accepted' WHERE id = ?", args: [offer.id] });
+    await db.execute({
+      sql: "UPDATE waste_listings SET status = 'claimed', claimed_by_id = ?, claimed_by_name = ? WHERE id = ?",
+      args: [offer.buyer_id, offer.buyer_name, listingId],
+    });
+
+    const updated = await db.execute({ sql: 'SELECT * FROM waste_listings WHERE id = ?', args: [listingId] });
+    res.json({ listing: updated.rows[0] });
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
+});
+
+app.patch('/api/listings/:id/complete', authMiddleware, async (req, res) => {
+  try {
+    const listingId = Number(req.params.id);
+    await db.execute({ sql: "UPDATE waste_listings SET status = 'completed' WHERE id = ?", args: [listingId] });
+    const updated = await db.execute({ sql: 'SELECT * FROM waste_listings WHERE id = ?', args: [listingId] });
+    res.json({ listing: updated.rows[0] });
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
+});
+
+// Real-Time Listing Chat Messages
+app.get('/api/listings/:id/messages', async (req, res) => {
+  try {
+    const listingId = Number(req.params.id);
+    const result = await db.execute({
+      sql: 'SELECT * FROM listing_messages WHERE listing_id = ? ORDER BY id ASC',
+      args: [listingId],
+    });
+    res.json({ messages: result.rows });
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
+});
+
+app.post('/api/listings/:id/messages', authMiddleware, async (req, res) => {
+  try {
+    const listingId = Number(req.params.id);
+    const text = String(req.body?.message || '').trim();
+    if (!text) return res.status(400).json({ error: 'Message cannot be empty' });
+
+    const result = await db.execute({
+      sql: `INSERT INTO listing_messages (listing_id, sender_id, sender_name, sender_role, message)
+            VALUES (?, ?, ?, ?, ?)`,
+      args: [listingId, req.user.id, req.user.business_name || req.user.name, req.user.role, text],
+    });
+    const created = await db.execute({
+      sql: 'SELECT * FROM listing_messages WHERE id = ?',
+      args: [Number(result.lastInsertRowid)],
+    });
+    res.status(201).json({ message: created.rows[0] });
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
+});
+
+// Free Scrap Photo Classification API (visual feature scoring + live market rates)
+app.post('/api/classify-scrap', async (req, res) => {
+  try {
+    const f = req.body?.features || {};
+    const fname = String(f.filename || '').toLowerCase();
+
+    const scores = {
+      'circuit-boards': (Number(f.pcbRatio) || 0) * 3.2 + (Number(f.edgeDensity) || 0) * 0.8,
+      'copper-wire': (Number(f.copperRatio) || 0) * 3.0 + (Number(f.edgeDensity) || 0) * 0.4,
+      aluminium: (Number(f.silverRatio) || 0) * 2.1 + (Number(f.edgeDensity) || 0) * 0.5,
+      'cardboard-paper': (Number(f.kraftRatio) || 0) * 2.4,
+      'pet-plastic': (Number(f.plasticRatio) || 0) * 2.3,
+      batteries: (Number(f.darkRatio) || 0) * 2.0,
+      'brass-steel': (Number(f.copperRatio) || 0) * 1.4 + (Number(f.silverRatio) || 0) * 1.1,
+      appliances: (Number(f.darkRatio) || 0) * 1.1 + (Number(f.silverRatio) || 0) * 1.2 + (Number(f.edgeDensity) || 0) * 0.6,
+    };
+
+    if (fname.includes('pcb') || fname.includes('board') || fname.includes('motherboard') || fname.includes('cpu')) {
+      scores['circuit-boards'] += 1.5;
+    }
+    if (fname.includes('copper') || fname.includes('wire') || fname.includes('cable')) {
+      scores['copper-wire'] += 1.5;
+    }
+    if (fname.includes('alum') || fname.includes('can') || fname.includes('foil')) {
+      scores.aluminium += 1.5;
+    }
+    if (fname.includes('paper') || fname.includes('cardboard') || fname.includes('carton') || fname.includes('book')) {
+      scores['cardboard-paper'] += 1.5;
+    }
+    if (fname.includes('plastic') || fname.includes('pet') || fname.includes('bottle')) {
+      scores['pet-plastic'] += 1.5;
+    }
+    if (fname.includes('battery') || fname.includes('inverter') || fname.includes('ups')) {
+      scores.batteries += 1.5;
+    }
+    if (fname.includes('brass') || fname.includes('steel') || fname.includes('loha') || fname.includes('iron')) {
+      scores['brass-steel'] += 1.5;
+    }
+    if (fname.includes('laptop') || fname.includes('tv') || fname.includes('fridge') || fname.includes('appliance')) {
+      scores.appliances += 1.5;
+    }
+
+    const sorted = Object.entries(scores).sort((a, b) => b[1] - a[1]);
+    const bestSlug = sorted[0][0];
+    const bestScore = sorted[0][1];
+    const confidence = `${Math.min(97, Math.max(76, Math.round(74 + bestScore * 14)))}%`;
+
+    const reasons = {
+      'circuit-boards': 'Detected PCB solder-mask tones & fine electronic trace density',
+      'copper-wire': 'Detected warm metallic copper/orange sheen & wire texture',
+      aluminium: 'Detected bright silver-gray metallic reflectance',
+      'cardboard-paper': 'Detected matte kraft/paper tones & low surface glare',
+      'pet-plastic': 'Detected cool translucent/rigid polymer highlights',
+      batteries: 'Detected dense dark casing profile typical of lead-acid/UPS units',
+      'brass-steel': 'Detected mixed alloy/metallic luster & heavy edge contrast',
+      appliances: 'Detected multi-material chassis & glass/metal contrast',
+    };
+
+    const [matRes, market, recRes] = await Promise.all([
+      db.execute({ sql: 'SELECT * FROM materials WHERE slug = ? AND is_active = 1', args: [bestSlug] }),
+      getLiveMarketBenchmarks({ range: '1d' }).catch(() => ({ quotes: {} })),
+      db.execute(
+        "SELECT id, business_name, name, city, pincode FROM users WHERE role = 'recycler' AND is_active = 1 ORDER BY CASE WHEN capacity_mta > 0 THEN 0 ELSE 1 END, id ASC LIMIT 1"
+      ),
+    ]);
+
+    const m = matRes.rows[0];
+    if (!m) return res.status(404).json({ error: 'Material not found' });
+
+    const mapping = MATERIAL_MARKET_MAP[m.slug];
+    const quote = mapping ? market?.quotes?.[mapping.symbol] : null;
+    const factor = quote ? 1 + quote.dailyChangePct / 100 : 1;
+    const minPrice = Math.max(1, Math.round(m.min_price * factor));
+    const maxPrice = Math.max(1, Math.round(m.max_price * factor));
+    const pct = quote ? quote.changePercent : 0;
+
+    res.json({
+      classification: {
+        material_id: m.id,
+        slug: m.slug,
+        name: m.name,
+        category: m.category,
+        min_price: minPrice,
+        max_price: maxPrice,
+        unit: m.unit,
+        change_percent: pct,
+        trend: pct > 0.05 ? 'up' : pct < -0.05 ? 'down' : 'flat',
+        confidence,
+        reason: reasons[bestSlug] || 'Matched visual & material characteristics',
+        recommended_recycler: recRes.rows[0] || null,
+      },
+    });
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
+});
+
+// Notifications Feed: Chat/Offers, New Products with Weight, & Live Price Hikes/Drops
+app.get('/api/notifications', async (req, res) => {
+  try {
+    let currentUser = null;
+    const authHeader = req.headers.authorization || '';
+    if (authHeader.startsWith('Bearer ')) {
+      try {
+        currentUser = jwt.verify(authHeader.slice(7), JWT_SECRET);
+      } catch {
+        currentUser = null;
+      }
+    }
+
+    const [listingsRes, offersRes, chatRes, matRes, market] = await Promise.all([
+      db.execute("SELECT * FROM waste_listings WHERE status = 'open' ORDER BY id DESC LIMIT 5"),
+      db.execute(
+        `SELECT o.*, l.title as listing_title, l.weight_kg, l.unit, l.poster_id
+         FROM waste_offers o
+         LEFT JOIN waste_listings l ON o.listing_id = l.id
+         ORDER BY o.id DESC LIMIT 5`
+      ),
+      db.execute(
+        `SELECT m.*, l.title as listing_title
+         FROM listing_messages m
+         LEFT JOIN waste_listings l ON m.listing_id = l.id
+         ORDER BY m.id DESC LIMIT 5`
+      ),
+      db.execute('SELECT * FROM materials WHERE is_active = 1 ORDER BY id ASC'),
+      getLiveMarketBenchmarks({ range: '1d' }).catch(() => ({ quotes: {} })),
+    ]);
+
+    const notifications = [];
+
+    // 1. Live Price Hikes & Drops
+    const quotes = market?.quotes || {};
+    for (const m of matRes.rows) {
+      const mapping = MATERIAL_MARKET_MAP[m.slug];
+      const quote = mapping ? quotes[mapping.symbol] : null;
+      if (!quote) continue;
+      const pct = quote.changePercent;
+      if (Math.abs(pct) < 0.1) continue;
+      const isUp = pct > 0;
+      const factor = 1 + quote.dailyChangePct / 100;
+      const liveMin = Math.max(1, Math.round(m.min_price * factor));
+      const liveMax = Math.max(1, Math.round(m.max_price * factor));
+      notifications.push({
+        id: `price-${m.slug}-${isUp ? 'up' : 'down'}`,
+        type: 'price',
+        trend: isUp ? 'up' : 'down',
+        title: `${m.name}`,
+        body: `₹${liveMin}–₹${liveMax}/${m.unit} · ${isUp ? 'Up' : 'Down'} vs yesterday`,
+        badge: `${isUp ? '▲ +' : '▼ '}${pct.toFixed(1)}%`,
+        time: 'Live',
+        link: '/materials',
+      });
+    }
+
+    // 2. New Products with Weight
+    for (const l of listingsRes.rows) {
+      const priceLabel = l.listing_type === 'free' ? 'Free pickup' : `₹${l.asking_price}`;
+      notifications.push({
+        id: `product-${l.id}`,
+        type: 'product',
+        title: `New Waste Product · ${l.weight_kg} ${l.unit}`,
+        body: `${l.title} (${priceLabel}) in ${l.area || l.city}`,
+        badge: `${l.weight_kg} ${l.unit}`,
+        time: l.created_at || 'Recent',
+        link: '/marketplace',
+      });
+    }
+
+    // 3. Chat & Offer Messages
+    for (const m of chatRes.rows) {
+      notifications.push({
+        id: `msg-${m.id}`,
+        type: 'chat',
+        title: `Chat from ${m.sender_name}`,
+        body: `"${m.message}" · ${m.listing_title || 'Waste Listing'}`,
+        badge: 'Chat',
+        time: m.created_at || 'Recent',
+        link: '/marketplace',
+      });
+    }
+    for (const o of offersRes.rows) {
+      notifications.push({
+        id: `chat-${o.id}`,
+        type: 'chat',
+        title: `Chat from ${o.buyer_name}`,
+        body: `${o.message ? `"${o.message}"` : `Offered ₹${o.offer_price}`} · ${o.listing_title || 'Waste Listing'}`,
+        badge: `₹${o.offer_price}`,
+        time: o.created_at || 'Recent',
+        link: '/marketplace',
+      });
+    }
+
+    // 4. Personal Pickup Updates (if logged in)
+    if (currentUser) {
+      const pickupsRes = await db.execute({
+        sql: `SELECT * FROM pickups WHERE seller_id = ? OR recycler_id = ? ORDER BY id DESC LIMIT 3`,
+        args: [currentUser.id, currentUser.id],
+      });
+      for (const p of pickupsRes.rows) {
+        const statusLabel = p.status ? p.status.charAt(0).toUpperCase() + p.status.slice(1) : 'Updated';
+        notifications.push({
+          id: `pickup-${p.id}-${p.status}`,
+          type: 'pickup',
+          title: `Pickup ${p.code}`,
+          body: `${p.material_name} (${p.estimated_weight_kg} kg) · ${p.scheduled_slot}`,
+          badge: statusLabel,
+          time: p.updated_at || p.created_at || 'Recent',
+          link: currentUser.role === 'recycler' ? '/recycler' : '/portal',
+        });
+      }
+    }
+
+    res.json({ notifications });
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
+});
+
+if (!process.env.VERCEL) {
+  ensureDbInitialized()
+    .then(async () => {
+      // Backfill real coordinates for any recycler accounts missing lat/lng
+      try {
+        const missing = await db.execute(
+          "SELECT id, address, city, state, pincode FROM users WHERE role = 'recycler' AND (lat IS NULL OR lng IS NULL)"
+        );
+        for (const u of missing.rows) {
+          const geo = await geocodeIndiaLocation({
+            address: u.address || '',
+            city: u.city || '',
+            state: u.state || '',
+            pincode: u.pincode || '',
+          });
+          if (geo) {
+            await db.execute({
+              sql: 'UPDATE users SET lat = ?, lng = ? WHERE id = ?',
+              args: [geo.lat, geo.lng, u.id],
+            });
+          }
+        }
+      } catch {
+        // non-fatal backfill
+      }
+
+      app.listen(PORT, () => {
+        console.log(`Kabadiwala Connect API running on http://localhost:${PORT} (Turso/libSQL ready)`);
+      });
+    })
+    .catch((err) => {
+      console.error('Failed to initialize Turso/libSQL database:', err);
+      process.exit(1);
+    });
+}
+
+export default app;
