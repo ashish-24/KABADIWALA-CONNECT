@@ -119,18 +119,30 @@ export default function AuthPage() {
     else navigate('/portal');
   };
 
-  const sendOtpToEmail = async (targetEmail, targetName) => {
+  const goToStep = (nextStep) => {
+    setError('');
+    setStep(nextStep);
+  };
+
+  const sendOtpToEmail = async (targetEmail, targetName, { checkAvailability = false } = {}) => {
+    setError('');
     setSendingOtp(true);
     try {
       const data = await apiFetch('/auth/send-otp', {
         method: 'POST',
-        body: JSON.stringify({ email: targetEmail, name: targetName }),
+        body: JSON.stringify({
+          email: targetEmail.trim(),
+          name: targetName.trim(),
+          checkAvailability,
+        }),
       });
       setOtpInfo(data);
       setOtp(['', '', '', '', '', '']);
       setResendTimer(28);
+      return true;
     } catch (err) {
       setError(err.message);
+      return false;
     } finally {
       setSendingOtp(false);
     }
@@ -143,26 +155,20 @@ export default function AuthPage() {
       setError('Please accept the Terms and Privacy Notice to continue.');
       return;
     }
+    if (!name.trim() || !email.trim()) {
+      setError('Please enter your name and email address.');
+      return;
+    }
+    if (password.length < 6) {
+      setError('Password must be at least 6 characters.');
+      return;
+    }
     setLoading(true);
     try {
-      await register({
-        name,
-        email,
-        password,
-        role,
-        business_name: role === 'recycler' ? bizName || `${name} Recycling` : '',
-        city: regLocMeta.city || serviceArea.split(',')[0]?.trim() || 'Bengaluru',
-        state: regLocMeta.state || '',
-        pincode: regLocMeta.pincode || '',
-        address: serviceArea,
-        lat: regLocMeta.lat ?? null,
-        lng: regLocMeta.lng ?? null,
-        materials_accepted: selectedMats.join(', '),
-      });
-      await sendOtpToEmail(email, name);
-      setStep('otp');
-    } catch (err) {
-      setError(err.message);
+      const sent = await sendOtpToEmail(email, name, { checkAvailability: true });
+      if (sent) {
+        setStep('otp');
+      }
     } finally {
       setLoading(false);
     }
@@ -171,16 +177,35 @@ export default function AuthPage() {
   const handleVerifyOtp = async (e) => {
     e.preventDefault();
     setError('');
-    const code = otp.join('').trim();
+    const code = otp.join('').replace(/\D/g, '').trim();
     if (code.length !== 6) {
       setError('Please enter all 6 digits of your verification code.');
       return;
     }
     setLoading(true);
     try {
-      await apiFetch('/auth/verify-otp', {
+      const verifyData = await apiFetch('/auth/verify-otp', {
         method: 'POST',
-        body: JSON.stringify({ email, code }),
+        body: JSON.stringify({
+          email: email.trim(),
+          code,
+          otpToken: otpInfo?.otpToken,
+        }),
+      });
+      await register({
+        name: name.trim(),
+        email: email.trim(),
+        password,
+        role,
+        business_name: role === 'recycler' ? bizName || `${name.trim()} Recycling` : '',
+        city: regLocMeta.city || serviceArea.split(',')[0]?.trim() || 'Bengaluru',
+        state: regLocMeta.state || '',
+        pincode: regLocMeta.pincode || '',
+        address: serviceArea,
+        lat: regLocMeta.lat ?? null,
+        lng: regLocMeta.lng ?? null,
+        materials_accepted: selectedMats.join(', '),
+        verificationToken: verifyData.verificationToken,
       });
       setStep('success');
     } catch (err) {
@@ -188,6 +213,19 @@ export default function AuthPage() {
     } finally {
       setLoading(false);
     }
+  };
+
+  const applyOtpDigits = (startIndex, rawText) => {
+    const digits = String(rawText || '').replace(/\D/g, '');
+    if (!digits) return;
+    const baseIndex = digits.length >= 6 ? 0 : startIndex;
+    const next = [...otp];
+    for (let offset = 0; offset < digits.length && baseIndex + offset < 6; offset++) {
+      next[baseIndex + offset] = digits[offset];
+    }
+    setOtp(next);
+    const focusIndex = Math.min(baseIndex + digits.length, 5);
+    document.getElementById(`otp-digit-${focusIndex}`)?.focus();
   };
 
   const handleFinishSetup = async () => {
@@ -360,13 +398,13 @@ export default function AuthPage() {
               })}
             </div>
 
-            <button onClick={() => setStep('register')} className="mt-6 kc-btn-primary !px-6 !py-2.5">
+            <button onClick={() => goToStep('register')} className="mt-6 kc-btn-primary !px-6 !py-2.5">
               Continue as {ROLES.find((x) => x.id === role)?.title.split(' ')[0]}
             </button>
 
             <div className="mt-4 text-xs text-[#6B7280]">
               Already part of the loop?{' '}
-              <button onClick={() => setStep('login')} className="font-semibold text-[#6C47FF] hover:underline">
+              <button onClick={() => goToStep('login')} className="font-semibold text-[#6C47FF] hover:underline">
                 Sign In
               </button>
             </div>
@@ -451,15 +489,15 @@ export default function AuthPage() {
             </label>
 
             <div className="flex items-center gap-3">
-              <button type="button" onClick={() => setStep('role')} className="kc-btn-outline !text-xs">Back</button>
-              <button type="submit" disabled={loading} className="kc-btn-primary !text-xs">
-                {loading ? 'Creating account…' : 'Create account'}
+              <button type="button" onClick={() => goToStep('role')} className="kc-btn-outline !text-xs">Back</button>
+              <button type="submit" disabled={loading || sendingOtp} className="kc-btn-primary !text-xs">
+                {loading || sendingOtp ? 'Sending code…' : 'Create account'}
               </button>
             </div>
 
             <div className="text-xs text-[#6B7280]">
               Already have an account?{' '}
-              <button type="button" onClick={() => setStep('login')} className="font-semibold text-[#6C47FF] hover:underline">
+              <button type="button" onClick={() => goToStep('login')} className="font-semibold text-[#6C47FF] hover:underline">
                 Sign In
               </button>
             </div>
@@ -493,21 +531,39 @@ export default function AuthPage() {
                 <input
                   key={i}
                   id={`otp-digit-${i}`}
+                  type="text"
                   inputMode="numeric"
-                  maxLength={1}
+                  autoComplete={i === 0 ? 'one-time-code' : 'off'}
                   value={digit}
+                  onFocus={(e) => e.target.select()}
+                  onPaste={(e) => {
+                    e.preventDefault();
+                    applyOtpDigits(i, e.clipboardData.getData('text'));
+                  }}
                   onChange={(e) => {
-                    const val = e.target.value.replace(/\D/g, '').slice(-1);
-                    const next = [...otp];
-                    next[i] = val;
-                    setOtp(next);
-                    if (val && i < 5) {
-                      document.getElementById(`otp-digit-${i + 1}`)?.focus();
+                    const digits = e.target.value.replace(/\D/g, '');
+                    if (!digits) {
+                      const next = [...otp];
+                      next[i] = '';
+                      setOtp(next);
+                      return;
                     }
+                    if (digits.length === 2 && otp[i]) {
+                      const typed = digits[0] === otp[i] ? digits[1] : digits[0];
+                      applyOtpDigits(i, typed);
+                      return;
+                    }
+                    applyOtpDigits(i, digits);
                   }}
                   onKeyDown={(e) => {
                     if (e.key === 'Backspace' && !otp[i] && i > 0) {
                       document.getElementById(`otp-digit-${i - 1}`)?.focus();
+                    } else if (e.key === 'ArrowLeft' && i > 0) {
+                      e.preventDefault();
+                      document.getElementById(`otp-digit-${i - 1}`)?.focus();
+                    } else if (e.key === 'ArrowRight' && i < 5) {
+                      e.preventDefault();
+                      document.getElementById(`otp-digit-${i + 1}`)?.focus();
                     }
                   }}
                   className="h-12 text-center text-base font-bold rounded-xl border border-[#E2DFF0] focus:border-[#6C47FF] focus:ring-2 focus:ring-[#6C47FF]/20 focus:outline-none"
@@ -515,16 +571,21 @@ export default function AuthPage() {
               ))}
             </div>
 
-            <button type="submit" disabled={loading} className="kc-btn-primary !text-xs">
-              {loading ? 'Verifying…' : 'Verify code'}
-            </button>
+            <div className="flex items-center gap-3">
+              <button type="button" onClick={() => goToStep('register')} className="kc-btn-outline !text-xs">
+                Change email
+              </button>
+              <button type="submit" disabled={loading || sendingOtp} className="kc-btn-primary !text-xs">
+                {loading ? 'Verifying…' : 'Verify code'}
+              </button>
+            </div>
 
             <div className="text-xs text-[#6B7280] flex items-center gap-3">
               <span>Resend available in 00:{String(resendTimer).padStart(2, '0')}</span>
               <button
                 type="button"
                 disabled={resendTimer > 0 || sendingOtp}
-                onClick={() => sendOtpToEmail(email, name)}
+                onClick={() => sendOtpToEmail(email, name, { checkAvailability: true })}
                 className="px-3 py-1.5 rounded-lg bg-[#EDE9FE] text-[#6C47FF] font-semibold disabled:opacity-50"
               >
                 {sendingOtp ? 'Sending…' : 'Resend code'}
@@ -545,16 +606,16 @@ export default function AuthPage() {
               <div className="w-9 h-9 rounded-full border border-[#6C47FF] flex items-center justify-center text-[#6C47FF]">
                 <Check className="w-4 h-4" />
               </div>
-              <div className="text-xs font-bold text-[#059669]">• Demo verification complete</div>
+              <div className="text-xs font-bold text-[#059669]">• Email verified</div>
               <h3 className="text-xl font-extrabold text-[#111827]">Welcome, {name || 'Asha'}.</h3>
               <p className="text-xs text-[#6B7280]">
                 Now choose your service area, materials and preferences. You can change these later in Settings.
               </p>
               <button
-                onClick={() => setStep(role === 'recycler' ? 'business' : 'setup')}
+                onClick={() => goToStep(role === 'recycler' ? 'business' : 'setup')}
                 className="kc-btn-primary !text-xs"
               >
-                {role === 'recycler' ? 'Set up recycler profile' : 'Set up collector profile'}
+                {role === 'recycler' ? 'Set up recycler profile' : role === 'household' ? 'Set up your profile' : 'Set up collector profile'}
               </button>
             </div>
 
@@ -780,7 +841,7 @@ export default function AuthPage() {
                   <input type="checkbox" className="rounded" />
                   <span>Remember this device</span>
                 </label>
-                <button type="button" onClick={() => setStep('forgot')} className="text-[#6C47FF] font-semibold hover:underline">
+                <button type="button" onClick={() => goToStep('forgot')} className="text-[#6C47FF] font-semibold hover:underline">
                   Forgot password?
                 </button>
               </div>
@@ -800,7 +861,7 @@ export default function AuthPage() {
               </div>
             )}
 
-            <button type="button" onClick={() => setStep('role')} className="kc-btn-outline !text-xs">
+            <button type="button" onClick={() => goToStep('role')} className="kc-btn-outline !text-xs">
               New here? Create an account
             </button>
           </div>
@@ -848,7 +909,7 @@ export default function AuthPage() {
               </button>
             </div>
 
-            <button type="button" onClick={() => setStep('login')} className="text-xs font-semibold text-[#6C47FF] hover:underline">
+            <button type="button" onClick={() => goToStep('login')} className="text-xs font-semibold text-[#6C47FF] hover:underline">
               Return to Sign In
             </button>
           </div>

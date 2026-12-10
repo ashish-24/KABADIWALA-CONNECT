@@ -1,5 +1,6 @@
 import express from 'express';
 import cors from 'cors';
+import crypto from 'crypto';
 import dotenv from 'dotenv';
 import bcrypt from 'bcryptjs';
 import jwt from 'jsonwebtoken';
@@ -115,8 +116,8 @@ async function geocodeIndiaLocation({ address = '', city = '', state = '', pinco
 app.post('/api/auth/register', async (req, res) => {
   try {
     const {
-      name,
-      email,
+      name: rawName,
+      email: rawEmail,
       phone = '',
       password,
       role = 'collector',
@@ -130,14 +131,34 @@ app.post('/api/auth/register', async (req, res) => {
       lng = null,
       auth_license = '',
       materials_accepted = '',
+      verificationToken = '',
     } = req.body;
+    const name = String(rawName || '').trim();
+    const email = normalizeEmail(rawEmail);
     if (!name || !email || !password) {
       return res.status(400).json({ error: 'Name, email, and password are required.' });
+    }
+    if (!isValidEmail(email)) {
+      return res.status(400).json({ error: 'Please enter a valid email address.' });
+    }
+    if (String(password).length < 6) {
+      return res.status(400).json({ error: 'Password must be at least 6 characters.' });
     }
     if (String(role).toLowerCase() === 'admin') {
       return res.status(403).json({ error: 'Admin registration is disabled.' });
     }
-    const existing = await db.execute({ sql: 'SELECT id FROM users WHERE email = ?', args: [email.toLowerCase()] });
+    if (!verificationToken) {
+      return res.status(400).json({ error: 'Please verify your email with the 6-digit OTP before creating an account.' });
+    }
+    try {
+      const verifiedPayload = jwt.verify(String(verificationToken), JWT_SECRET);
+      if (verifiedPayload?.purpose !== 'email_verified' || verifiedPayload?.email !== email) {
+        return res.status(400).json({ error: 'Email verification does not match this address. Please verify again.' });
+      }
+    } catch {
+      return res.status(400).json({ error: 'Email verification expired. Please request and verify a new OTP.' });
+    }
+    const existing = await db.execute({ sql: 'SELECT id FROM users WHERE email = ?', args: [email] });
     if (existing.rows.length > 0) {
       return res.status(409).json({ error: 'An account with this email already exists.' });
     }
@@ -155,7 +176,7 @@ app.post('/api/auth/register', async (req, res) => {
     const result = await db.execute({
       sql: `INSERT INTO users (name, email, phone, password_hash, role, business_name, city, pincode, state, address, capacity_mta, lat, lng, auth_license, materials_accepted, verified_status)
             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-      args: [name, email.toLowerCase(), phone, hash, role, business_name, city, pincode, state, address, Number(capacity_mta) || 0, finalLat, finalLng, auth_license, materials_accepted, verifiedStatus],
+      args: [name, email, phone, hash, role, business_name, city, pincode, state, address, Number(capacity_mta) || 0, finalLat, finalLng, auth_license, materials_accepted, verifiedStatus],
     });
     const created = await db.execute({ sql: 'SELECT * FROM users WHERE id = ?', args: [Number(result.lastInsertRowid)] });
     const user = sanitizeUser(created.rows[0]);
@@ -210,33 +231,115 @@ app.post('/api/auth/login', async (req, res) => {
   }
 });
 
-// Real Gmail / Free OTP Email Verification
-const otpStore = new Map();
-let etherealAccountPromise = null;
+// Real Gmail OTP Email Verification (DB-backed for Vercel/serverless persistence)
+const OTP_TTL_MS = 10 * 60 * 1000;
+const OTP_MAX_ATTEMPTS = 5;
+
+function normalizeEmail(email) {
+  return String(email || '').trim().toLowerCase();
+}
+
+function isValidEmail(email) {
+  return /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email);
+}
+
+function escapeHtml(str) {
+  return String(str || '')
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;')
+    .replace(/'/g, '&#39;');
+}
+
+function hashOtpCode(email, code) {
+  return crypto.createHmac('sha256', JWT_SECRET).update(`${email}:${code}`).digest('hex');
+}
+
+function timingSafeEqualHex(a, b) {
+  const bufA = Buffer.from(String(a || ''), 'hex');
+  const bufB = Buffer.from(String(b || ''), 'hex');
+  if (bufA.length === 0 || bufA.length !== bufB.length) return false;
+  return crypto.timingSafeEqual(bufA, bufB);
+}
+
+function signEmailVerificationToken(email) {
+  return jwt.sign({ email, purpose: 'email_verified' }, JWT_SECRET, { expiresIn: '15m' });
+}
+
+function signOtpChallengeToken(email, code, expiresAt) {
+  const nonce = crypto.randomBytes(12).toString('hex');
+  const mac = crypto
+    .createHmac('sha256', JWT_SECRET)
+    .update(`${email}:${nonce}:${code}:${expiresAt}`)
+    .digest('hex');
+  return jwt.sign({ email, nonce, expiresAt, mac, purpose: 'otp_challenge' }, JWT_SECRET, { expiresIn: '10m' });
+}
+
+function verifyOtpChallengeToken(token, email, code) {
+  try {
+    const decoded = jwt.verify(String(token || ''), JWT_SECRET);
+    if (decoded?.purpose !== 'otp_challenge' || decoded?.email !== email || !decoded?.nonce || !decoded?.mac) {
+      return { valid: false, reason: 'missing' };
+    }
+    if (Date.now() > Number(decoded.expiresAt)) {
+      return { valid: false, reason: 'expired' };
+    }
+    const expectedMac = crypto
+      .createHmac('sha256', JWT_SECRET)
+      .update(`${email}:${decoded.nonce}:${code}:${decoded.expiresAt}`)
+      .digest('hex');
+    if (!timingSafeEqualHex(decoded.mac, expectedMac)) {
+      return { valid: false, reason: 'mismatch' };
+    }
+    return { valid: true };
+  } catch (err) {
+    if (err?.name === 'TokenExpiredError') {
+      return { valid: false, reason: 'expired' };
+    }
+    return { valid: false, reason: 'missing' };
+  }
+}
 
 app.post('/api/auth/send-otp', async (req, res) => {
   try {
-    const email = (req.body?.email || '').trim().toLowerCase();
-    const name = (req.body?.name || 'User').trim();
-    if (!email || !email.includes('@')) {
+    const email = normalizeEmail(req.body?.email);
+    const name = String(req.body?.name || 'User').trim() || 'User';
+    const checkAvailability = Boolean(req.body?.checkAvailability);
+
+    if (!email || !isValidEmail(email)) {
       return res.status(400).json({ error: 'Valid email address is required.' });
     }
 
-    const code = String(Math.floor(100000 + Math.random() * 900000));
-    otpStore.set(email, { code, expiresAt: Date.now() + 10 * 60 * 1000 });
+    if (checkAvailability) {
+      const existing = await db.execute({ sql: 'SELECT id FROM users WHERE email = ?', args: [email] });
+      if (existing.rows.length > 0) {
+        return res.status(409).json({ error: 'An account with this email already exists.' });
+      }
+    }
 
     const gmailUser = (process.env.GMAIL_USER || '').trim();
-    const gmailPass = (process.env.GMAIL_APP_PASSWORD || '').trim();
+    const gmailPass = (process.env.GMAIL_APP_PASSWORD || '').replace(/\s+/g, '');
+    if (!gmailUser || !gmailPass) {
+      return res.status(503).json({
+        error: 'Gmail SMTP is not configured on the server. Add GMAIL_USER and GMAIL_APP_PASSWORD in environment variables to send real OTP emails.',
+      });
+    }
+
+    const code = String(crypto.randomInt(100000, 1000000));
+    const expiresAt = Date.now() + OTP_TTL_MS;
+    const codeHash = hashOtpCode(email, code);
+    const safeName = escapeHtml(name);
 
     const mailOptions = {
-      from: gmailUser ? `"Kabadiwala Connect" <${gmailUser}>` : '"Kabadiwala Connect" <no-reply@kabadiwalaconnect.in>',
+      from: `"Kabadiwala Connect" <${gmailUser}>`,
       to: email,
       subject: `${code} is your Kabadiwala Connect verification code`,
       text: `Hi ${name},\n\nYour Kabadiwala Connect verification OTP is: ${code}\n\nThis code expires in 10 minutes.\n`,
       html: `
         <div style="font-family: 'Segoe UI', Arial, sans-serif; max-width: 480px; margin: 0 auto; padding: 24px; border: 1px solid #E5E7EB; border-radius: 16px;">
           <h2 style="color: #6C47FF; margin: 0 0 8px;">Kabadiwala Connect</h2>
-          <p style="color: #374151; font-size: 14px;">Hi ${name},</p>
+          <p style="color: #374151; font-size: 14px;">Hi ${safeName},</p>
           <p style="color: #374151; font-size: 14px;">Use this 6-digit verification code to verify your email address:</p>
           <div style="background: #F5F3FF; border: 1px solid #DDD6FE; border-radius: 12px; padding: 16px; text-align: center; font-size: 28px; font-weight: 800; letter-spacing: 6px; color: #111827; margin: 16px 0;">
             ${code}
@@ -246,39 +349,99 @@ app.post('/api/auth/send-otp', async (req, res) => {
       `,
     };
 
-    if (gmailUser && gmailPass) {
-      const transporter = nodemailer.createTransport({
-        service: 'gmail',
-        auth: { user: gmailUser, pass: gmailPass },
-      });
-      await transporter.sendMail(mailOptions);
-      return res.json({ ok: true, mode: 'gmail', message: `Verification code sent to ${email}` });
-    }
-
-    return res.status(503).json({
-      error: 'Gmail SMTP is not configured on the server. Add GMAIL_USER and GMAIL_APP_PASSWORD in .env to send real OTP emails.',
+    const transporter = nodemailer.createTransport({
+      service: 'gmail',
+      auth: { user: gmailUser, pass: gmailPass },
+      connectionTimeout: 8000,
+      greetingTimeout: 8000,
+      socketTimeout: 10000,
     });
+    await transporter.sendMail(mailOptions);
+
+    await db.execute({
+      sql: `INSERT INTO email_otps (email, code_hash, expires_at, attempts, updated_at)
+            VALUES (?, ?, ?, 0, datetime('now'))
+            ON CONFLICT(email) DO UPDATE SET
+              code_hash = excluded.code_hash,
+              expires_at = excluded.expires_at,
+              attempts = 0,
+              updated_at = datetime('now')`,
+      args: [email, codeHash, expiresAt],
+    });
+
+    const otpToken = signOtpChallengeToken(email, code, expiresAt);
+    return res.json({ ok: true, mode: 'gmail', message: `Verification code sent to ${email}`, otpToken });
   } catch (err) {
     res.status(500).json({ error: err.message });
   }
 });
 
 app.post('/api/auth/verify-otp', async (req, res) => {
-  const email = (req.body?.email || '').trim().toLowerCase();
-  const code = String(req.body?.code || '').trim();
-  const record = otpStore.get(email);
-  if (!record) {
+  try {
+    const email = normalizeEmail(req.body?.email);
+    const code = String(req.body?.code || '').replace(/\D/g, '').trim();
+    const otpToken = req.body?.otpToken;
+
+    if (!email || !isValidEmail(email)) {
+      return res.status(400).json({ error: 'Valid email address is required.' });
+    }
+    if (code.length !== 6) {
+      return res.status(400).json({ error: 'Please enter all 6 digits of your verification code.' });
+    }
+
+    const found = await db.execute({
+      sql: 'SELECT email, code_hash, expires_at, attempts FROM email_otps WHERE email = ?',
+      args: [email],
+    });
+
+    if (found.rows.length > 0) {
+      const record = found.rows[0];
+      if (Date.now() > Number(record.expires_at)) {
+        await db.execute({ sql: 'DELETE FROM email_otps WHERE email = ?', args: [email] });
+        return res.status(400).json({ error: 'OTP expired. Please click Resend code.' });
+      }
+      if (Number(record.attempts) >= OTP_MAX_ATTEMPTS) {
+        await db.execute({ sql: 'DELETE FROM email_otps WHERE email = ?', args: [email] });
+        return res.status(429).json({ error: 'Too many invalid attempts. Please click Resend code.' });
+      }
+      const submittedHash = hashOtpCode(email, code);
+      if (!timingSafeEqualHex(record.code_hash, submittedHash)) {
+        await db.execute({
+          sql: "UPDATE email_otps SET attempts = attempts + 1, updated_at = datetime('now') WHERE email = ?",
+          args: [email],
+        });
+        return res.status(400).json({ error: 'Invalid verification code. Please check and try again.' });
+      }
+      await db.execute({ sql: 'DELETE FROM email_otps WHERE email = ?', args: [email] });
+      return res.json({
+        ok: true,
+        verified: true,
+        verificationToken: signEmailVerificationToken(email),
+      });
+    }
+
+    // Stateless fallback only for ephemeral /tmp serverless instances without Turso
+    if (process.env.VERCEL && !process.env.TURSO_DATABASE_URL && otpToken) {
+      const check = verifyOtpChallengeToken(otpToken, email, code);
+      if (check.valid) {
+        return res.json({
+          ok: true,
+          verified: true,
+          verificationToken: signEmailVerificationToken(email),
+        });
+      }
+      if (check.reason === 'expired') {
+        return res.status(400).json({ error: 'OTP expired. Please click Resend code.' });
+      }
+      if (check.reason === 'mismatch') {
+        return res.status(400).json({ error: 'Invalid verification code. Please check and try again.' });
+      }
+    }
+
     return res.status(400).json({ error: 'No OTP requested for this email. Click Resend code.' });
+  } catch (err) {
+    res.status(500).json({ error: err.message });
   }
-  if (Date.now() > record.expiresAt) {
-    otpStore.delete(email);
-    return res.status(400).json({ error: 'OTP expired. Please click Resend code.' });
-  }
-  if (record.code !== code) {
-    return res.status(400).json({ error: 'Invalid verification code. Please check and try again.' });
-  }
-  otpStore.delete(email);
-  res.json({ ok: true, verified: true });
 });
 
 app.get('/api/auth/me', authMiddleware, async (req, res) => {
