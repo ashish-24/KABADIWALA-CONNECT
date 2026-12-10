@@ -8,7 +8,8 @@ const DEMO_PASSWORD_HASH = '$2a$10$9nmFLULg1wlup0nHhc7Fse/4TUbceBG6z6gq9kYw23w1a
 dotenv.config();
 
 const defaultFileUrl = process.env.VERCEL ? 'file:/tmp/kabadiwala.db' : 'file:kabadiwala.db';
-const url = process.env.TURSO_DATABASE_URL || defaultFileUrl;
+const rawUrl = String(process.env.TURSO_DATABASE_URL || '').trim();
+const url = process.env.VERCEL && (!rawUrl || rawUrl === 'file:kabadiwala.db') ? defaultFileUrl : rawUrl || defaultFileUrl;
 const authToken = process.env.TURSO_AUTH_TOKEN || undefined;
 
 export const db = createClient({
@@ -37,6 +38,7 @@ export async function initDatabase() {
       auth_license TEXT DEFAULT '',
       verified_status TEXT NOT NULL DEFAULT 'verified',
       is_active INTEGER NOT NULL DEFAULT 1,
+      sync_ts INTEGER NOT NULL DEFAULT 0,
       created_at TEXT NOT NULL DEFAULT (datetime('now'))
     )`,
     `CREATE TABLE IF NOT EXISTS materials (
@@ -162,6 +164,7 @@ export async function initDatabase() {
     ['lat', 'ALTER TABLE users ADD COLUMN lat REAL'],
     ['lng', 'ALTER TABLE users ADD COLUMN lng REAL'],
     ['auth_license', "ALTER TABLE users ADD COLUMN auth_license TEXT DEFAULT ''"],
+    ['sync_ts', 'ALTER TABLE users ADD COLUMN sync_ts INTEGER DEFAULT 0'],
   ];
   for (const [col, sql] of userMigrations) {
     if (!existingCols.has(col)) {

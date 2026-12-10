@@ -36,6 +36,131 @@ app.use('/api', async (_req, _res, next) => {
   }
 });
 
+const SNAPSHOT_KEY = crypto.createHash('sha256').update(JWT_SECRET).digest();
+
+function isEphemeralVercelDb() {
+  const tursoUrl = String(process.env.TURSO_DATABASE_URL || '').trim();
+  return Boolean(process.env.VERCEL && (!tursoUrl || tursoUrl.startsWith('file:')));
+}
+
+function encryptAccountSnapshot(row) {
+  if (!isEphemeralVercelDb() || !row) return undefined;
+  const payload = {
+    email: row.email,
+    name: row.name,
+    phone: row.phone || '',
+    password_hash: row.password_hash,
+    role: row.role || 'collector',
+    business_name: row.business_name || '',
+    city: row.city || 'Bengaluru',
+    pincode: row.pincode || '560038',
+    state: row.state || '',
+    address: row.address || '',
+    capacity_mta: Number(row.capacity_mta) || 0,
+    lat: row.lat ?? null,
+    lng: row.lng ?? null,
+    auth_license: row.auth_license || '',
+    materials_accepted: row.materials_accepted || '',
+    verified_status: row.verified_status || 'verified',
+    is_active: row.is_active != null ? Number(row.is_active) : 1,
+    sync_ts: Number(row.sync_ts) || Date.now(),
+  };
+  const iv = crypto.randomBytes(12);
+  const cipher = crypto.createCipheriv('aes-256-gcm', SNAPSHOT_KEY, iv);
+  const encrypted = Buffer.concat([cipher.update(JSON.stringify(payload), 'utf8'), cipher.final()]);
+  const tag = cipher.getAuthTag();
+  return `${iv.toString('base64url')}.${tag.toString('base64url')}.${encrypted.toString('base64url')}`;
+}
+
+function decryptAccountSnapshot(token) {
+  try {
+    const parts = String(token || '').split('.');
+    if (parts.length !== 3) return null;
+    const iv = Buffer.from(parts[0], 'base64url');
+    const tag = Buffer.from(parts[1], 'base64url');
+    const ciphertext = Buffer.from(parts[2], 'base64url');
+    const decipher = crypto.createDecipheriv('aes-256-gcm', SNAPSHOT_KEY, iv);
+    decipher.setAuthTag(tag);
+    const plain = Buffer.concat([decipher.update(ciphertext), decipher.final()]).toString('utf8');
+    return JSON.parse(plain);
+  } catch {
+    return null;
+  }
+}
+
+async function hydrateUserFromSnapshot(snapshotToken, expectedEmail = null) {
+  if (!isEphemeralVercelDb() || !snapshotToken) return null;
+  const snap = decryptAccountSnapshot(snapshotToken);
+  if (!snap || !snap.email || !snap.password_hash) return null;
+  const snapEmail = normalizeEmail(snap.email);
+  if (expectedEmail && snapEmail !== normalizeEmail(expectedEmail)) return null;
+
+  const existing = await db.execute({ sql: 'SELECT * FROM users WHERE email = ?', args: [snapEmail] });
+  if (existing.rows.length === 0) {
+    await db.execute({
+      sql: `INSERT INTO users (name, email, phone, password_hash, role, business_name, city, pincode, state, address, capacity_mta, lat, lng, auth_license, materials_accepted, verified_status, is_active, sync_ts)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      args: [
+        snap.name || 'User',
+        snapEmail,
+        snap.phone || '',
+        snap.password_hash,
+        snap.role || 'collector',
+        snap.business_name || '',
+        snap.city || 'Bengaluru',
+        snap.pincode || '560038',
+        snap.state || '',
+        snap.address || '',
+        Number(snap.capacity_mta) || 0,
+        snap.lat ?? null,
+        snap.lng ?? null,
+        snap.auth_license || '',
+        snap.materials_accepted || '',
+        snap.verified_status || 'verified',
+        snap.is_active != null ? Number(snap.is_active) : 1,
+        Number(snap.sync_ts) || Date.now(),
+      ],
+    });
+    const inserted = await db.execute({ sql: 'SELECT * FROM users WHERE email = ?', args: [snapEmail] });
+    return inserted.rows[0] || null;
+  }
+
+  const row = existing.rows[0];
+  if (Number(snap.sync_ts || 0) > Number(row.sync_ts || 0)) {
+    await db.execute({
+      sql: `UPDATE users SET
+              name = ?, phone = ?, password_hash = ?, role = ?, business_name = ?,
+              city = ?, pincode = ?, state = ?, address = ?, capacity_mta = ?,
+              lat = ?, lng = ?, auth_license = ?, materials_accepted = ?,
+              verified_status = ?, is_active = ?, sync_ts = ?
+            WHERE email = ?`,
+      args: [
+        snap.name || row.name,
+        snap.phone ?? row.phone,
+        snap.password_hash,
+        snap.role || row.role,
+        snap.business_name ?? row.business_name,
+        snap.city ?? row.city,
+        snap.pincode ?? row.pincode,
+        snap.state ?? row.state,
+        snap.address ?? row.address,
+        Number(snap.capacity_mta) || 0,
+        snap.lat ?? null,
+        snap.lng ?? null,
+        snap.auth_license ?? row.auth_license,
+        snap.materials_accepted ?? row.materials_accepted,
+        snap.verified_status || row.verified_status,
+        snap.is_active != null ? Number(snap.is_active) : row.is_active,
+        Number(snap.sync_ts) || Date.now(),
+        snapEmail,
+      ],
+    });
+    const updated = await db.execute({ sql: 'SELECT * FROM users WHERE email = ?', args: [snapEmail] });
+    return updated.rows[0] || row;
+  }
+  return row;
+}
+
 function signToken(user) {
   return jwt.sign(
     { id: user.id, email: user.email, role: user.role, name: user.name, tokenType: 'session' },
@@ -44,7 +169,7 @@ function signToken(user) {
   );
 }
 
-function authMiddleware(req, res, next) {
+async function authMiddleware(req, res, next) {
   const header = req.headers.authorization || '';
   const token = header.startsWith('Bearer ') ? header.slice(7) : null;
   if (!token) return res.status(401).json({ error: 'Authentication required' });
@@ -54,6 +179,18 @@ function authMiddleware(req, res, next) {
       return res.status(401).json({ error: 'Invalid or expired token' });
     }
     req.user = decoded;
+    if (isEphemeralVercelDb()) {
+      const syncToken = req.headers['x-kc-account-sync'];
+      if (syncToken) {
+        await hydrateUserFromSnapshot(syncToken, decoded.email);
+      }
+      if (decoded.email) {
+        const localRow = await db.execute({ sql: 'SELECT id FROM users WHERE email = ?', args: [normalizeEmail(decoded.email)] });
+        if (localRow.rows.length > 0) {
+          req.user.id = localRow.rows[0].id;
+        }
+      }
+    }
     next();
   } catch {
     return res.status(401).json({ error: 'Invalid or expired token' });
@@ -166,8 +303,10 @@ app.post('/api/auth/register', async (req, res) => {
     if (existing.rows.length > 0) {
       return res.status(409).json({ error: 'An account with this email already exists.' });
     }
-    const hash = bcrypt.hashSync(password, 10);
+    const rawPassword = String(password || '');
+    const hash = bcrypt.hashSync(rawPassword, 10);
     const verifiedStatus = 'verified';
+    const syncTs = Date.now();
     let finalLat = lat != null && lat !== '' ? Number(lat) : null;
     let finalLng = lng != null && lng !== '' ? Number(lng) : null;
     if ((finalLat == null || finalLng == null) && (role === 'recycler' || address || city || pincode)) {
@@ -178,17 +317,22 @@ app.post('/api/auth/register', async (req, res) => {
       }
     }
     const result = await db.execute({
-      sql: `INSERT INTO users (name, email, phone, password_hash, role, business_name, city, pincode, state, address, capacity_mta, lat, lng, auth_license, materials_accepted, verified_status)
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-      args: [name, email, phone, hash, role, business_name, city, pincode, state, address, Number(capacity_mta) || 0, finalLat, finalLng, auth_license, materials_accepted, verifiedStatus],
+      sql: `INSERT INTO users (name, email, phone, password_hash, role, business_name, city, pincode, state, address, capacity_mta, lat, lng, auth_license, materials_accepted, verified_status, sync_ts)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      args: [name, email, phone, hash, role, business_name, city, pincode, state, address, Number(capacity_mta) || 0, finalLat, finalLng, auth_license, materials_accepted, verifiedStatus, syncTs],
     });
     const created = await db.execute({ sql: 'SELECT * FROM users WHERE id = ?', args: [Number(result.lastInsertRowid)] });
-    const user = sanitizeUser(created.rows[0]);
+    const createdRow = created.rows[0];
+    const user = sanitizeUser(createdRow);
     await db.execute({
       sql: `INSERT INTO audit_logs (actor_email, action, target_type, target_id, details) VALUES (?, 'REGISTER_USER', 'user', ?, ?)`,
       args: [user.email, String(user.id), `Registered as ${role}`],
     });
-    res.status(201).json({ user, token: signToken(user) });
+    res.status(201).json({
+      user,
+      token: signToken(user),
+      accountSnapshot: encryptAccountSnapshot(createdRow),
+    });
   } catch (err) {
     res.status(500).json({ error: err.message });
   }
@@ -238,6 +382,22 @@ function verifyLoginChallengeToken(token, email) {
   try {
     const decoded = jwt.verify(String(token || ''), JWT_SECRET);
     if (decoded?.purpose !== 'login_challenge' || decoded?.email !== email || !decoded?.id) {
+      return null;
+    }
+    return decoded;
+  } catch {
+    return null;
+  }
+}
+
+function signResetChallengeToken(user) {
+  return jwt.sign({ id: user.id, email: user.email, purpose: 'password_reset' }, JWT_SECRET, { expiresIn: '10m' });
+}
+
+function verifyResetChallengeToken(token, email) {
+  try {
+    const decoded = jwt.verify(String(token || ''), JWT_SECRET);
+    if (decoded?.purpose !== 'password_reset' || decoded?.email !== email || !decoded?.id) {
       return null;
     }
     return decoded;
@@ -382,7 +542,7 @@ async function verifySubmittedOtp({ email, code, otpToken }) {
   }
 
   // Stateless fallback only for ephemeral /tmp serverless instances without Turso
-  if (process.env.VERCEL && !process.env.TURSO_DATABASE_URL && otpToken) {
+  if (isEphemeralVercelDb() && otpToken) {
     const check = verifyOtpChallengeToken(otpToken, email, cleanCode);
     if (check.valid) return true;
     if (check.reason === 'expired') {
@@ -419,6 +579,10 @@ app.post('/api/auth/login', async (req, res) => {
     const email = normalizeEmail(identifier);
     if (!email || !isValidEmail(email)) {
       return res.status(400).json({ error: 'Valid email address is required.' });
+    }
+
+    if (req.body?.accountSnapshot) {
+      await hydrateUserFromSnapshot(req.body.accountSnapshot, email);
     }
 
     const found = await db.execute({ sql: 'SELECT * FROM users WHERE email = ?', args: [email] });
@@ -459,7 +623,10 @@ app.post('/api/auth/resend-login-otp', async (req, res) => {
     if (!challenge) {
       return res.status(401).json({ error: 'Sign-in session expired. Please enter your email and password again.' });
     }
-    const found = await db.execute({ sql: 'SELECT id, name, email, role, is_active FROM users WHERE id = ? AND email = ?', args: [challenge.id, email] });
+    if (req.body?.accountSnapshot) {
+      await hydrateUserFromSnapshot(req.body.accountSnapshot, email);
+    }
+    const found = await db.execute({ sql: 'SELECT id, name, email, role, is_active FROM users WHERE email = ?', args: [email] });
     if (found.rows.length === 0 || found.rows[0].role === 'admin' || !found.rows[0].is_active) {
       return res.status(403).json({ error: 'Account unavailable for sign-in.' });
     }
@@ -485,7 +652,11 @@ app.post('/api/auth/login-verify', async (req, res) => {
       otpToken: req.body?.otpToken,
     });
 
-    const found = await db.execute({ sql: 'SELECT * FROM users WHERE id = ? AND email = ?', args: [challenge.id, email] });
+    if (req.body?.accountSnapshot) {
+      await hydrateUserFromSnapshot(req.body.accountSnapshot, email);
+    }
+
+    const found = await db.execute({ sql: 'SELECT * FROM users WHERE email = ?', args: [email] });
     if (found.rows.length === 0) {
       return res.status(401).json({ error: 'Account not found.' });
     }
@@ -498,7 +669,125 @@ app.post('/api/auth/login-verify', async (req, res) => {
     }
 
     const user = sanitizeUser(row);
-    res.json({ user, token: signToken(user) });
+    res.json({
+      user,
+      token: signToken(user),
+      accountSnapshot: encryptAccountSnapshot(row),
+    });
+  } catch (err) {
+    res.status(err.status || 500).json({ error: err.message });
+  }
+});
+
+app.post('/api/auth/forgot-password', async (req, res) => {
+  try {
+    const email = normalizeEmail(req.body?.email);
+    if (!email || !isValidEmail(email)) {
+      return res.status(400).json({ error: 'Please enter a valid email address.' });
+    }
+
+    if (req.body?.accountSnapshot) {
+      await hydrateUserFromSnapshot(req.body.accountSnapshot, email);
+    }
+
+    const found = await db.execute({ sql: 'SELECT * FROM users WHERE email = ?', args: [email] });
+    if (found.rows.length === 0) {
+      return res.status(404).json({ error: 'No account found with this email address.' });
+    }
+    const row = found.rows[0];
+    if (row.role === 'admin') {
+      return res.status(403).json({ error: 'Admin password cannot be reset via email recovery.' });
+    }
+    if (!row.is_active) {
+      return res.status(403).json({ error: 'This account has been suspended.' });
+    }
+
+    const { otpToken } = await sendOtpEmailAndStore(row.email, row.name, 'reset your account password');
+    const resetChallengeToken = signResetChallengeToken(row);
+    return res.json({
+      ok: true,
+      mode: 'gmail',
+      email: row.email,
+      message: `Password reset OTP sent to ${row.email}`,
+      otpToken,
+      resetChallengeToken,
+    });
+  } catch (err) {
+    res.status(err.status || 500).json({ error: err.message });
+  }
+});
+
+app.post('/api/auth/resend-reset-otp', async (req, res) => {
+  try {
+    const email = normalizeEmail(req.body?.email);
+    const challenge = verifyResetChallengeToken(req.body?.resetChallengeToken, email);
+    if (!challenge) {
+      return res.status(401).json({ error: 'Password reset session expired. Please request a new reset code.' });
+    }
+    if (req.body?.accountSnapshot) {
+      await hydrateUserFromSnapshot(req.body.accountSnapshot, email);
+    }
+    const found = await db.execute({ sql: 'SELECT id, name, email, role, is_active FROM users WHERE email = ?', args: [email] });
+    if (found.rows.length === 0 || found.rows[0].role === 'admin' || !found.rows[0].is_active) {
+      return res.status(403).json({ error: 'Account unavailable for password reset.' });
+    }
+    const row = found.rows[0];
+    const { otpToken } = await sendOtpEmailAndStore(row.email, row.name, 'reset your account password');
+    return res.json({ ok: true, mode: 'gmail', message: `Password reset OTP sent to ${row.email}`, otpToken });
+  } catch (err) {
+    res.status(err.status || 500).json({ error: err.message });
+  }
+});
+
+app.post('/api/auth/reset-password', async (req, res) => {
+  try {
+    const email = normalizeEmail(req.body?.email);
+    const newPassword = String(req.body?.newPassword || '');
+    const challenge = verifyResetChallengeToken(req.body?.resetChallengeToken, email);
+    if (!challenge) {
+      return res.status(401).json({ error: 'Password reset session expired. Please request a new reset code.' });
+    }
+    if (newPassword.length < 6) {
+      return res.status(400).json({ error: 'Password must be at least 6 characters.' });
+    }
+
+    await verifySubmittedOtp({
+      email,
+      code: req.body?.code,
+      otpToken: req.body?.otpToken,
+    });
+
+    if (req.body?.accountSnapshot) {
+      await hydrateUserFromSnapshot(req.body.accountSnapshot, email);
+    }
+
+    const found = await db.execute({ sql: 'SELECT * FROM users WHERE email = ?', args: [email] });
+    if (found.rows.length === 0) {
+      return res.status(404).json({ error: 'Account not found.' });
+    }
+    const row = found.rows[0];
+    if (row.role === 'admin') {
+      return res.status(403).json({ error: 'Admin password cannot be reset via email recovery.' });
+    }
+
+    const nextHash = bcrypt.hashSync(newPassword, 10);
+    const syncTs = Date.now();
+    await db.execute({
+      sql: 'UPDATE users SET password_hash = ?, sync_ts = ? WHERE email = ?',
+      args: [nextHash, syncTs, email],
+    });
+    await db.execute({
+      sql: `INSERT INTO audit_logs (actor_email, action, target_type, target_id, details) VALUES (?, 'RESET_PASSWORD', 'user', ?, 'Password reset via OTP verification')`,
+      args: [email, String(row.id)],
+    });
+
+    const updated = await db.execute({ sql: 'SELECT * FROM users WHERE email = ?', args: [email] });
+    const updatedRow = updated.rows[0];
+    return res.json({
+      ok: true,
+      message: 'Password updated! Please sign in with your new password.',
+      accountSnapshot: encryptAccountSnapshot(updatedRow),
+    });
   } catch (err) {
     res.status(err.status || 500).json({ error: err.message });
   }
@@ -515,6 +804,9 @@ app.post('/api/auth/send-otp', async (req, res) => {
     }
 
     if (checkAvailability) {
+      if (req.body?.accountSnapshot) {
+        await hydrateUserFromSnapshot(req.body.accountSnapshot, email);
+      }
       const existing = await db.execute({ sql: 'SELECT id FROM users WHERE email = ?', args: [email] });
       if (existing.rows.length > 0) {
         return res.status(409).json({ error: 'An account with this email already exists.' });
@@ -547,50 +839,64 @@ app.post('/api/auth/verify-otp', async (req, res) => {
 });
 
 app.get('/api/auth/me', authMiddleware, async (req, res) => {
-  const found = await db.execute({ sql: 'SELECT * FROM users WHERE id = ?', args: [req.user.id] });
-  if (found.rows.length === 0) return res.status(404).json({ error: 'User not found' });
-  res.json({ user: sanitizeUser(found.rows[0]) });
+  try {
+    const found = await db.execute({ sql: 'SELECT * FROM users WHERE id = ?', args: [req.user.id] });
+    if (found.rows.length === 0) return res.status(404).json({ error: 'User not found' });
+    const row = found.rows[0];
+    res.json({ user: sanitizeUser(row), accountSnapshot: encryptAccountSnapshot(row) });
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
 });
 
 app.put('/api/auth/profile', authMiddleware, async (req, res) => {
-  const { name, phone, business_name, city, pincode, state, address, capacity_mta, lat, lng, auth_license, verified_status, materials_accepted } = req.body;
-  let finalLat = lat != null && lat !== '' ? Number(lat) : null;
-  let finalLng = lng != null && lng !== '' ? Number(lng) : null;
-  if ((finalLat == null || finalLng == null) && (address || city || pincode || state)) {
-    const geo = await geocodeIndiaLocation({ address, city, state, pincode });
-    if (geo) {
-      finalLat = geo.lat;
-      finalLng = geo.lng;
+  try {
+    const { name, phone, business_name, city, pincode, state, address, capacity_mta, lat, lng, auth_license, verified_status, materials_accepted } = req.body;
+    let finalLat = lat != null && lat !== '' ? Number(lat) : null;
+    let finalLng = lng != null && lng !== '' ? Number(lng) : null;
+    if ((finalLat == null || finalLng == null) && (address || city || pincode || state)) {
+      const geo = await geocodeIndiaLocation({ address, city, state, pincode });
+      if (geo) {
+        finalLat = geo.lat;
+        finalLng = geo.lng;
+      }
     }
+    const syncTs = Date.now();
+    await db.execute({
+      sql: `UPDATE users SET name = COALESCE(?, name), phone = COALESCE(?, phone),
+            business_name = COALESCE(?, business_name), city = COALESCE(?, city),
+            pincode = COALESCE(?, pincode), state = COALESCE(?, state),
+            address = COALESCE(?, address), capacity_mta = COALESCE(?, capacity_mta),
+            lat = COALESCE(?, lat), lng = COALESCE(?, lng),
+            auth_license = COALESCE(?, auth_license), verified_status = COALESCE(?, verified_status),
+            materials_accepted = COALESCE(?, materials_accepted),
+            sync_ts = ?
+            WHERE id = ?`,
+      args: [
+        name ?? null,
+        phone ?? null,
+        business_name ?? null,
+        city ?? null,
+        pincode ?? null,
+        state ?? null,
+        address ?? null,
+        capacity_mta ?? null,
+        finalLat,
+        finalLng,
+        auth_license ?? null,
+        verified_status ?? null,
+        materials_accepted ?? null,
+        syncTs,
+        req.user.id,
+      ],
+    });
+    const updated = await db.execute({ sql: 'SELECT * FROM users WHERE id = ?', args: [req.user.id] });
+    if (updated.rows.length === 0) return res.status(404).json({ error: 'User not found' });
+    const row = updated.rows[0];
+    res.json({ user: sanitizeUser(row), accountSnapshot: encryptAccountSnapshot(row) });
+  } catch (err) {
+    res.status(500).json({ error: err.message });
   }
-  await db.execute({
-    sql: `UPDATE users SET name = COALESCE(?, name), phone = COALESCE(?, phone),
-          business_name = COALESCE(?, business_name), city = COALESCE(?, city),
-          pincode = COALESCE(?, pincode), state = COALESCE(?, state),
-          address = COALESCE(?, address), capacity_mta = COALESCE(?, capacity_mta),
-          lat = COALESCE(?, lat), lng = COALESCE(?, lng),
-          auth_license = COALESCE(?, auth_license), verified_status = COALESCE(?, verified_status),
-          materials_accepted = COALESCE(?, materials_accepted)
-          WHERE id = ?`,
-    args: [
-      name ?? null,
-      phone ?? null,
-      business_name ?? null,
-      city ?? null,
-      pincode ?? null,
-      state ?? null,
-      address ?? null,
-      capacity_mta ?? null,
-      finalLat,
-      finalLng,
-      auth_license ?? null,
-      verified_status ?? null,
-      materials_accepted ?? null,
-      req.user.id,
-    ],
-  });
-  const updated = await db.execute({ sql: 'SELECT * FROM users WHERE id = ?', args: [req.user.id] });
-  res.json({ user: sanitizeUser(updated.rows[0]) });
 });
 
 app.delete('/api/auth/account', authMiddleware, async (req, res) => {

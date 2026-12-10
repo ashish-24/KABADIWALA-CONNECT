@@ -5,6 +5,9 @@ if (typeof window !== 'undefined' && localStorage.getItem('kc_token')) {
   localStorage.removeItem('kc_token');
 }
 
+const SNAPSHOTS_KEY = 'kc_account_snapshots';
+const ACTIVE_EMAIL_KEY = 'kc_user_email';
+
 export function getToken() {
   return sessionStorage.getItem('kc_token');
 }
@@ -12,6 +15,63 @@ export function getToken() {
 export function setToken(token) {
   if (token) sessionStorage.setItem('kc_token', token);
   else sessionStorage.removeItem('kc_token');
+}
+
+export function getActiveUserEmail() {
+  try {
+    return sessionStorage.getItem(ACTIVE_EMAIL_KEY) || '';
+  } catch {
+    return '';
+  }
+}
+
+export function setActiveUserEmail(email) {
+  try {
+    const clean = String(email || '').trim().toLowerCase();
+    if (clean) sessionStorage.setItem(ACTIVE_EMAIL_KEY, clean);
+    else sessionStorage.removeItem(ACTIVE_EMAIL_KEY);
+  } catch {
+    // ignore storage errors
+  }
+}
+
+function readSnapshotMap() {
+  try {
+    const raw = localStorage.getItem(SNAPSHOTS_KEY);
+    return raw ? JSON.parse(raw) : {};
+  } catch {
+    return {};
+  }
+}
+
+export function getAccountSnapshot(email) {
+  const key = String(email || '').trim().toLowerCase();
+  if (!key) return undefined;
+  return readSnapshotMap()[key];
+}
+
+export function saveAccountSnapshot(email, snapshot) {
+  const key = String(email || '').trim().toLowerCase();
+  if (!key || !snapshot) return;
+  try {
+    const map = readSnapshotMap();
+    map[key] = snapshot;
+    localStorage.setItem(SNAPSHOTS_KEY, JSON.stringify(map));
+  } catch {
+    // ignore storage quota errors
+  }
+}
+
+export function removeAccountSnapshot(email) {
+  const key = String(email || '').trim().toLowerCase();
+  if (!key) return;
+  try {
+    const map = readSnapshotMap();
+    delete map[key];
+    localStorage.setItem(SNAPSHOTS_KEY, JSON.stringify(map));
+  } catch {
+    // ignore storage errors
+  }
 }
 
 const inFlightGets = new Map();
@@ -45,9 +105,11 @@ export async function apiFetch(path, options = {}) {
     return inFlightGets.get(dedupeKey);
   }
 
+  const activeSnapshot = token ? getAccountSnapshot(getActiveUserEmail()) : undefined;
   const headers = {
     ...(options.body != null ? { 'Content-Type': 'application/json' } : {}),
     ...(token ? { Authorization: `Bearer ${token}` } : {}),
+    ...(activeSnapshot ? { 'X-KC-Account-Sync': activeSnapshot } : {}),
     ...(options.headers || {}),
   };
 

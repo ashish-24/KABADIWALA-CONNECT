@@ -20,7 +20,7 @@ import LanguageSwitcher from '../components/LanguageSwitcher';
 import HeroIllustration from '../components/HeroIllustration';
 import { useAuth } from '../context/AuthContext';
 import { useLanguage } from '../context/LanguageContext';
-import { apiFetch } from '../lib/api';
+import { apiFetch, getAccountSnapshot, saveAccountSnapshot } from '../lib/api';
 
 const ROLES = [
   {
@@ -54,8 +54,10 @@ const COLLECT_MATERIALS = [
 
 export default function AuthPage() {
   const [searchParams] = useSearchParams();
-  const initialMode = searchParams.get('mode') === 'login' ? 'login' : 'role';
-  const initialRole = searchParams.get('role') || 'collector';
+  const modeParam = searchParams.get('mode');
+  const roleParam = searchParams.get('role');
+  const initialMode = modeParam === 'login' ? 'login' : 'role';
+  const initialRole = roleParam || 'collector';
 
   // Steps: 'role' | 'register' | 'otp' | 'success' | 'setup' | 'business' | 'login' | 'forgot'
   const [step, setStep] = useState(initialMode);
@@ -98,11 +100,13 @@ export default function AuthPage() {
 
   // Forgot password
   const [recoveryEmail, setRecoveryEmail] = useState('');
-  const [recoverySent, setRecoverySent] = useState(false);
+  const [resetChallengeToken, setResetChallengeToken] = useState('');
   const [newPass, setNewPass] = useState('');
   const [confirmPass, setConfirmPass] = useState('');
+  const [showNewPass, setShowNewPass] = useState(false);
 
   const [error, setError] = useState('');
+  const [notice, setNotice] = useState('');
   const [loading, setLoading] = useState(false);
 
   const { login, verifyLoginOtp, register, updateProfile } = useAuth();
@@ -110,10 +114,24 @@ export default function AuthPage() {
   const navigate = useNavigate();
 
   useEffect(() => {
-    if (step !== 'otp' || resendTimer <= 0) return;
+    if (modeParam === 'login') {
+      setError('');
+      setNotice('');
+      setStep('login');
+    } else if (modeParam === 'register') {
+      setError('');
+      setNotice('');
+      if (roleParam) setRole(roleParam);
+      setStep('role');
+    }
+  }, [modeParam, roleParam]);
+
+  useEffect(() => {
+    const timerActive = step === 'otp' || (step === 'forgot' && Boolean(resetChallengeToken));
+    if (!timerActive || resendTimer <= 0) return;
     const t = setTimeout(() => setResendTimer((s) => s - 1), 1000);
     return () => clearTimeout(t);
-  }, [step, resendTimer]);
+  }, [step, resetChallengeToken, resendTimer]);
 
   const redirectByRole = (r) => {
     if (r === 'admin') navigate('/admin');
@@ -121,8 +139,18 @@ export default function AuthPage() {
     else navigate('/portal');
   };
 
-  const goToStep = (nextStep) => {
+  const goToStep = (nextStep, { keepNotice = false } = {}) => {
     setError('');
+    if (!keepNotice) setNotice('');
+    if (nextStep === 'forgot') {
+      if (!recoveryEmail && email && email.includes('@')) {
+        setRecoveryEmail(email.trim());
+      }
+      setResetChallengeToken('');
+      setOtp(['', '', '', '', '', '']);
+      setNewPass('');
+      setConfirmPass('');
+    }
     setStep(nextStep);
   };
 
@@ -136,6 +164,7 @@ export default function AuthPage() {
           email: targetEmail.trim(),
           name: targetName.trim(),
           checkAvailability,
+          ...(checkAvailability ? { accountSnapshot: getAccountSnapshot(targetEmail) } : {}),
         }),
       });
       setOtpInfo(data);
@@ -311,6 +340,7 @@ export default function AuthPage() {
   const handleLogin = async (e) => {
     e.preventDefault();
     setError('');
+    setNotice('');
     setLoading(true);
     try {
       const res = await login(email, password);
@@ -332,6 +362,153 @@ export default function AuthPage() {
       setLoading(false);
     }
   };
+
+  const handleForgotSendOtp = async (e) => {
+    e.preventDefault();
+    setError('');
+    setNotice('');
+    const target = recoveryEmail.trim();
+    if (!target || !target.includes('@')) {
+      setError('Please enter your registered email address.');
+      return;
+    }
+    setSendingOtp(true);
+    try {
+      const data = await apiFetch('/auth/forgot-password', {
+        method: 'POST',
+        body: JSON.stringify({
+          email: target,
+          accountSnapshot: getAccountSnapshot(target),
+        }),
+      });
+      setResetChallengeToken(data.resetChallengeToken || '');
+      setOtpInfo(data);
+      setOtp(['', '', '', '', '', '']);
+      setResendTimer(28);
+    } catch (err) {
+      setError(err.message);
+    } finally {
+      setSendingOtp(false);
+    }
+  };
+
+  const handleResendResetOtp = async () => {
+    setError('');
+    setSendingOtp(true);
+    try {
+      const target = recoveryEmail.trim();
+      const data = await apiFetch('/auth/resend-reset-otp', {
+        method: 'POST',
+        body: JSON.stringify({
+          email: target,
+          resetChallengeToken,
+          accountSnapshot: getAccountSnapshot(target),
+        }),
+      });
+      setOtpInfo(data);
+      setOtp(['', '', '', '', '', '']);
+      setResendTimer(28);
+    } catch (err) {
+      setError(err.message);
+    } finally {
+      setSendingOtp(false);
+    }
+  };
+
+  const handleResetPasswordSubmit = async (e) => {
+    e.preventDefault();
+    setError('');
+    const target = recoveryEmail.trim();
+    const code = otp.join('').replace(/\D/g, '').trim();
+    if (code.length !== 6) {
+      setError('Please enter all 6 digits of your password reset OTP.');
+      return;
+    }
+    if (newPass.length < 6) {
+      setError('New password must be at least 6 characters.');
+      return;
+    }
+    if (newPass !== confirmPass) {
+      setError('New password and confirm password do not match.');
+      return;
+    }
+    setLoading(true);
+    try {
+      const data = await apiFetch('/auth/reset-password', {
+        method: 'POST',
+        body: JSON.stringify({
+          email: target,
+          code,
+          newPassword: newPass,
+          otpToken: otpInfo?.otpToken,
+          resetChallengeToken,
+          accountSnapshot: getAccountSnapshot(target),
+        }),
+      });
+      if (data.accountSnapshot) {
+        saveAccountSnapshot(target, data.accountSnapshot);
+      }
+      setEmail(target);
+      setPassword('');
+      setResetChallengeToken('');
+      setNewPass('');
+      setConfirmPass('');
+      setOtp(['', '', '', '', '', '']);
+      setNotice(data.message || 'Password updated! Please sign in with your new password.');
+      goToStep('login', { keepNotice: true });
+    } catch (err) {
+      setError(err.message);
+    } finally {
+      setLoading(false);
+    }
+  };
+
+  const renderOtpGrid = () => (
+    <div className="grid grid-cols-6 gap-2.5">
+      {otp.map((digit, i) => (
+        <input
+          key={i}
+          id={`otp-digit-${i}`}
+          type="text"
+          inputMode="numeric"
+          autoComplete={i === 0 ? 'one-time-code' : 'off'}
+          value={digit}
+          onFocus={(e) => e.target.select()}
+          onPaste={(e) => {
+            e.preventDefault();
+            applyOtpDigits(i, e.clipboardData.getData('text'));
+          }}
+          onChange={(e) => {
+            const digits = e.target.value.replace(/\D/g, '');
+            if (!digits) {
+              const next = [...otp];
+              next[i] = '';
+              setOtp(next);
+              return;
+            }
+            if (digits.length === 2 && otp[i]) {
+              const typed = digits[0] === otp[i] ? digits[1] : digits[0];
+              applyOtpDigits(i, typed);
+              return;
+            }
+            applyOtpDigits(i, digits);
+          }}
+          onKeyDown={(e) => {
+            if (e.key === 'Backspace' && !otp[i] && i > 0) {
+              document.getElementById(`otp-digit-${i - 1}`)?.focus();
+            } else if (e.key === 'ArrowLeft' && i > 0) {
+              e.preventDefault();
+              document.getElementById(`otp-digit-${i - 1}`)?.focus();
+            } else if (e.key === 'ArrowRight' && i < 5) {
+              e.preventDefault();
+              document.getElementById(`otp-digit-${i + 1}`)?.focus();
+            }
+          }}
+          className="h-12 text-center text-base font-bold rounded-xl border border-[#E2DFF0] focus:border-[#6C47FF] focus:ring-2 focus:ring-[#6C47FF]/20 focus:outline-none"
+        />
+      ))}
+    </div>
+  );
 
   const toggleMaterial = (mat) => {
     setSelectedMats((prev) =>
@@ -386,6 +563,12 @@ export default function AuthPage() {
           </Link>
           <LanguageSwitcher />
         </div>
+
+        {notice && (
+          <div className="mb-4 rounded-xl bg-[#ECFDF5] border border-[#A7F3D0] px-4 py-3 text-xs font-medium text-[#047857]">
+            {notice}
+          </div>
+        )}
 
         {error && (
           <div className="mb-4 rounded-xl bg-[#FEF2F2] border border-[#FECACA] px-4 py-3 text-xs font-medium text-[#991B1B]">
@@ -555,50 +738,7 @@ export default function AuthPage() {
               </div>
             )}
 
-            <div className="grid grid-cols-6 gap-2.5">
-              {otp.map((digit, i) => (
-                <input
-                  key={i}
-                  id={`otp-digit-${i}`}
-                  type="text"
-                  inputMode="numeric"
-                  autoComplete={i === 0 ? 'one-time-code' : 'off'}
-                  value={digit}
-                  onFocus={(e) => e.target.select()}
-                  onPaste={(e) => {
-                    e.preventDefault();
-                    applyOtpDigits(i, e.clipboardData.getData('text'));
-                  }}
-                  onChange={(e) => {
-                    const digits = e.target.value.replace(/\D/g, '');
-                    if (!digits) {
-                      const next = [...otp];
-                      next[i] = '';
-                      setOtp(next);
-                      return;
-                    }
-                    if (digits.length === 2 && otp[i]) {
-                      const typed = digits[0] === otp[i] ? digits[1] : digits[0];
-                      applyOtpDigits(i, typed);
-                      return;
-                    }
-                    applyOtpDigits(i, digits);
-                  }}
-                  onKeyDown={(e) => {
-                    if (e.key === 'Backspace' && !otp[i] && i > 0) {
-                      document.getElementById(`otp-digit-${i - 1}`)?.focus();
-                    } else if (e.key === 'ArrowLeft' && i > 0) {
-                      e.preventDefault();
-                      document.getElementById(`otp-digit-${i - 1}`)?.focus();
-                    } else if (e.key === 'ArrowRight' && i < 5) {
-                      e.preventDefault();
-                      document.getElementById(`otp-digit-${i + 1}`)?.focus();
-                    }
-                  }}
-                  className="h-12 text-center text-base font-bold rounded-xl border border-[#E2DFF0] focus:border-[#6C47FF] focus:ring-2 focus:ring-[#6C47FF]/20 focus:outline-none"
-                />
-              ))}
-            </div>
+            {renderOtpGrid()}
 
             <div className="flex items-center gap-3">
               <button
@@ -822,8 +962,8 @@ export default function AuthPage() {
               <p className="mt-1 text-xs text-[#6B7280]">Sign in to your role-specific workspace.</p>
             </div>
 
-            <div className="flex items-center gap-2 text-xs">
-              {['collector', 'recycler', 'admin'].map((r) => (
+            <div className="flex flex-wrap items-center gap-2 text-xs">
+              {['collector', 'household', 'recycler', 'admin'].map((r) => (
                 <button
                   key={r}
                   type="button"
@@ -890,47 +1030,123 @@ export default function AuthPage() {
           </div>
         )}
 
-        {/* 7. FORGOT PASSWORD RECOVERY (Image 4) */}
+        {/* 7. FORGOT PASSWORD RECOVERY */}
         {step === 'forgot' && (
           <div className="space-y-5">
             <div>
-              <div className="text-[11px] font-bold uppercase tracking-widest text-[#6C47FF]">YOUR NEXT CHAPTER STARTS HERE</div>
-              <h2 className="mt-1 text-2xl sm:text-3xl font-extrabold text-[#111827]">Let&apos;s get you back in.</h2>
-              <p className="mt-1 text-xs text-[#6B7280]">Enter your registered mobile number or email to preview the recovery journey.</p>
-            </div>
-
-            <div className="kc-card p-3">
-              <div className="text-[10px] text-[#6B7280]">Mobile or email</div>
-              <input className="w-full text-xs font-medium text-[#111827] mt-0.5 focus:outline-none" value={recoveryEmail} onChange={(e) => setRecoveryEmail(e.target.value)} placeholder="asha@example.com" />
-            </div>
-
-            <button type="button" onClick={() => setRecoverySent(true)} className="kc-btn-primary !text-xs">
-              Send recovery instructions · Demo
-            </button>
-
-            <div className="rounded-xl bg-[#F5F3FF] border border-[#E4DFFB] p-4">
-              <div className="text-xs font-bold text-[#111827]">Privacy-preserving confirmation</div>
-              <p className="text-[11px] text-[#4B5563] mt-0.5">
-                {recoverySent
-                  ? 'If an account exists, recovery instructions have been queued without disclosing account registration status.'
-                  : 'If an account exists, recovery instructions would be sent. This design never discloses whether an address is registered.'}
+              <div className="text-[11px] font-bold uppercase tracking-widest text-[#6C47FF]">
+                ACCOUNT RECOVERY · OTP VERIFIED
+              </div>
+              <h2 className="mt-1 text-2xl sm:text-3xl font-extrabold text-[#111827]">
+                Reset your password.
+              </h2>
+              <p className="mt-1 text-xs text-[#6B7280]">
+                {resetChallengeToken
+                  ? `Enter the 6-digit OTP sent to ${recoveryEmail.trim()} and choose your new password.`
+                  : 'Enter your registered email address to receive a 6-digit password reset OTP.'}
               </p>
             </div>
 
-            <div className="kc-card p-5 space-y-3">
-              <div className="text-sm font-bold text-[#111827]">Choose a new password · next state</div>
-              <div className="kc-card p-3">
-                <div className="text-[10px] text-[#6B7280]">New password</div>
-                <input type="password" className="w-full text-xs mt-0.5 focus:outline-none" value={newPass} onChange={(e) => setNewPass(e.target.value)} placeholder="••••••••••••" />
-              </div>
-              <div className="kc-card p-3">
-                <div className="text-[10px] text-[#6B7280]">Confirm password</div>
-                <input type="password" className="w-full text-xs mt-0.5 focus:outline-none" value={confirmPass} onChange={(e) => setConfirmPass(e.target.value)} placeholder="••••••••••••" />
-              </div>
-              <button type="button" onClick={() => setStep('login')} className="kc-btn-outline !text-xs">
-                Save new password · Demo
-              </button>
-            </div>
+            {!resetChallengeToken ? (
+              <form onSubmit={handleForgotSendOtp} className="space-y-4">
+                <div className="kc-card p-3">
+                  <div className="text-[10px] text-[#6B7280]">Registered email</div>
+                  <input
+                    type="email"
+                    required
+                    className="w-full text-xs font-medium text-[#111827] mt-0.5 focus:outline-none"
+                    value={recoveryEmail}
+                    onChange={(e) => setRecoveryEmail(e.target.value)}
+                    placeholder="you@gmail.com"
+                  />
+                </div>
+
+                <div className="flex items-center gap-3">
+                  <button type="button" onClick={() => goToStep('login')} className="kc-btn-outline !text-xs">
+                    Back to Sign In
+                  </button>
+                  <button type="submit" disabled={sendingOtp} className="kc-btn-primary !text-xs">
+                    {sendingOtp ? 'Sending OTP…' : 'Send Reset OTP'}
+                  </button>
+                </div>
+              </form>
+            ) : (
+              <form onSubmit={handleResetPasswordSubmit} className="space-y-4">
+                {otpInfo?.mode === 'gmail' && (
+                  <div className="rounded-xl bg-[#ECFDF5] border border-[#A7F3D0] p-4">
+                    <div className="text-xs font-bold text-[#047857]">Reset OTP sent to your Gmail</div>
+                    <p className="text-[11px] text-[#065F46] mt-0.5">
+                      Check <strong>{recoveryEmail.trim()}</strong> (Inbox or Spam) for your 6-digit code.
+                    </p>
+                  </div>
+                )}
+
+                {renderOtpGrid()}
+
+                <div className="kc-card p-3">
+                  <div className="text-[10px] text-[#6B7280]">New password</div>
+                  <div className="flex items-center justify-between gap-2 mt-0.5">
+                    <input
+                      type={showNewPass ? 'text' : 'password'}
+                      required
+                      minLength={6}
+                      className="w-full text-xs font-medium text-[#111827] focus:outline-none"
+                      value={newPass}
+                      onChange={(e) => setNewPass(e.target.value)}
+                      placeholder="Use at least 6 characters"
+                    />
+                    <button
+                      type="button"
+                      onClick={() => setShowNewPass(!showNewPass)}
+                      className="text-xs font-semibold text-[#6B7280]"
+                    >
+                      {showNewPass ? 'Hide' : 'Show'}
+                    </button>
+                  </div>
+                </div>
+
+                <div className="kc-card p-3">
+                  <div className="text-[10px] text-[#6B7280]">Confirm new password</div>
+                  <input
+                    type={showNewPass ? 'text' : 'password'}
+                    required
+                    minLength={6}
+                    className="w-full text-xs font-medium text-[#111827] mt-0.5 focus:outline-none"
+                    value={confirmPass}
+                    onChange={(e) => setConfirmPass(e.target.value)}
+                    placeholder="Re-enter your new password"
+                  />
+                </div>
+
+                <div className="flex items-center gap-3">
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setError('');
+                      setResetChallengeToken('');
+                    }}
+                    className="kc-btn-outline !text-xs"
+                  >
+                    Change email
+                  </button>
+                  <button type="submit" disabled={loading || sendingOtp} className="kc-btn-primary !text-xs">
+                    {loading ? 'Updating…' : 'Save New Password'}
+                  </button>
+                </div>
+
+                <div className="text-xs text-[#6B7280] flex items-center gap-3">
+                  <span>Resend available in 00:{String(resendTimer).padStart(2, '0')}</span>
+                  <button
+                    type="button"
+                    disabled={resendTimer > 0 || sendingOtp}
+                    onClick={handleResendResetOtp}
+                    className="px-3 py-1.5 rounded-lg bg-[#EDE9FE] text-[#6C47FF] font-semibold disabled:opacity-50"
+                  >
+                    {sendingOtp ? 'Sending…' : 'Resend code'}
+                  </button>
+                </div>
+              </form>
+            )}
 
             <button type="button" onClick={() => goToStep('login')} className="text-xs font-semibold text-[#6C47FF] hover:underline">
               Return to Sign In
