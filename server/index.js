@@ -6,6 +6,9 @@ import bcrypt from 'bcryptjs';
 import jwt from 'jsonwebtoken';
 import nodemailer from 'nodemailer';
 import { db, initDatabase } from './db.js';
+import { SPCB_DIRECTORY_RECYCLERS } from './authorized_recyclers.js';
+
+const DIRECTORY_RECYCLER_MAP = new Map(SPCB_DIRECTORY_RECYCLERS.map((r) => [Number(r.id), r]));
 
 dotenv.config();
 
@@ -1217,7 +1220,14 @@ app.get('/api/recyclers', async (req, res) => {
        ELSE 2
      END, id DESC`
   );
-  let recyclers = result.rows.map(sanitizeUser);
+  const dbRecyclers = result.rows.map(sanitizeUser);
+  const seenKeys = new Set(
+    dbRecyclers.map((r) => `${String(r.business_name || r.name || '').trim().toLowerCase()}::${String(r.city || '').trim().toLowerCase()}`)
+  );
+  const directoryRecyclers = SPCB_DIRECTORY_RECYCLERS.filter(
+    (r) => !seenKeys.has(`${String(r.business_name || '').trim().toLowerCase()}::${String(r.city || '').trim().toLowerCase()}`)
+  );
+  let recyclers = [...dbRecyclers, ...directoryRecyclers];
   if (state) {
     recyclers = recyclers.filter(r => (r.state || '').toLowerCase() === state.toLowerCase());
   }
@@ -1273,7 +1283,14 @@ app.get('/api/pickups', authMiddleware, async (req, res) => {
       args: [req.user.id],
     });
   }
-  res.json({ pickups: result.rows });
+  const pickups = (result.rows || []).map((p) => {
+    if (!p.recycler_name && p.recycler_id != null) {
+      const dirRec = DIRECTORY_RECYCLER_MAP.get(Number(p.recycler_id));
+      if (dirRec) return { ...p, recycler_name: dirRec.business_name };
+    }
+    return p;
+  });
+  res.json({ pickups });
 });
 
 app.post('/api/pickups', authMiddleware, async (req, res) => {
@@ -1437,7 +1454,25 @@ app.get('/api/listings', async (_req, res) => {
       ...l,
       offers: offersByListing[l.id] || [],
     }));
-    res.json({ listings });
+    res.json({ listings, ephemeral: isEphemeralVercelDb() });
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
+});
+
+app.get('/api/listings/:id', async (req, res) => {
+  res.set('Cache-Control', 'no-store');
+  try {
+    const listingId = Number(req.params.id);
+    const listingRes = await db.execute({ sql: 'SELECT * FROM waste_listings WHERE id = ?', args: [listingId] });
+    if (listingRes.rows.length === 0) {
+      return res.status(404).json({ error: 'Listing not found', ephemeral: isEphemeralVercelDb() });
+    }
+    const offersRes = await db.execute({ sql: 'SELECT * FROM waste_offers WHERE listing_id = ? ORDER BY id DESC', args: [listingId] });
+    res.json({
+      listing: { ...listingRes.rows[0], offers: offersRes.rows || [] },
+      ephemeral: isEphemeralVercelDb(),
+    });
   } catch (err) {
     res.status(500).json({ error: err.message });
   }
@@ -1463,7 +1498,14 @@ app.post('/api/listings', authMiddleware, async (req, res) => {
     }
     const code = `KC-WL-${Math.floor(2000 + Math.random() * 8000)}`;
     const priceVal = listing_type === 'free' ? 0 : Math.max(0, Number(asking_price) || 0);
-    const posterRow = await db.execute({ sql: 'SELECT name, business_name, role FROM users WHERE id = ?', args: [req.user.id] });
+    const posterEmail = normalizeEmail(req.user.email);
+    let posterRow = posterEmail
+      ? await db.execute({ sql: 'SELECT id, name, business_name, role FROM users WHERE email = ?', args: [posterEmail] })
+      : { rows: [] };
+    if (posterRow.rows.length === 0) {
+      posterRow = await db.execute({ sql: 'SELECT id, name, business_name, role FROM users WHERE id = ?', args: [req.user.id] });
+    }
+    const posterId = posterRow.rows[0]?.id ?? req.user.id;
     const posterName = posterRow.rows[0]?.business_name || posterRow.rows[0]?.name || req.user.name || 'Member';
     const posterRole = posterRow.rows[0]?.role || req.user.role || 'collector';
 
@@ -1472,8 +1514,8 @@ app.post('/api/listings', authMiddleware, async (req, res) => {
             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'open')`,
       args: [
         code,
-        req.user.id,
-        normalizeEmail(req.user.email),
+        posterId,
+        posterEmail,
         posterName,
         posterRole,
         String(title),

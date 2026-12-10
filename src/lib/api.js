@@ -113,11 +113,13 @@ export async function apiFetch(path, options = {}) {
     ...(options.headers || {}),
   };
 
+  const freshGet = method === 'GET' && !isCacheablePublicGet(path, method);
   const requestPromise = (async () => {
     const res = await fetch(`${API_BASE}${path}`, {
       ...options,
       method,
       headers,
+      ...(freshGet ? { cache: 'no-store' } : {}),
     });
 
     const data = await res.json().catch(() => ({}));

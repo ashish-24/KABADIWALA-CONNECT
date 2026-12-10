@@ -34,6 +34,8 @@ export default function FindRecyclersPage() {
   const [locationInput, setLocationInput] = useState('');
   const [userLocation, setUserLocation] = useState(null); // { lat, lng, label }
   const [radiusKm, setRadiusKm] = useState(100);
+  const [stateFilter, setStateFilter] = useState('All');
+  const [browseDirectory, setBrowseDirectory] = useState(false);
   const [locating, setLocating] = useState(false);
   const [locationError, setLocationError] = useState('');
   const [matFilter, setMatFilter] = useState('All materials');
@@ -113,26 +115,45 @@ export default function FindRecyclersPage() {
     }
 
     const ql = q.toLowerCase();
-    const localMatch = recyclers.find(
+    const localMatches = recyclers.filter(
       (r) =>
-        r.lat != null &&
-        r.lng != null &&
-        (r.city?.toLowerCase().includes(ql) ||
-          r.state?.toLowerCase().includes(ql) ||
-          r.pincode?.includes(q) ||
-          r.address?.toLowerCase().includes(ql))
+        (r.city || '').toLowerCase().includes(ql) ||
+        (r.state || '').toLowerCase().includes(ql) ||
+        (r.pincode || '').includes(q) ||
+        (r.address || '').toLowerCase().includes(ql) ||
+        (r.business_name || '').toLowerCase().includes(ql)
     );
-    if (localMatch) {
+    const withCoords = localMatches.find((r) => r.lat != null && r.lng != null);
+    if (withCoords) {
       setUserLocation({
-        lat: Number(localMatch.lat),
-        lng: Number(localMatch.lng),
-        label: `${localMatch.city}, ${localMatch.state}`,
+        lat: Number(withCoords.lat),
+        lng: Number(withCoords.lng),
+        label: `${withCoords.city}, ${withCoords.state}`,
       });
+      setBrowseDirectory(true);
+      setSelectedId(null);
+    } else if (localMatches.length > 0) {
+      setBrowseDirectory(true);
       setSelectedId(null);
     } else {
-      setLocationError(`Could not find "${q}" in India. Try a city name or 6-digit pincode.`);
+      setLocationError(`Could not find "${q}" in India. Try a city name, state, facility name, or 6-digit pincode.`);
     }
     setLocating(false);
+  };
+
+  const stateCounts = recyclers.reduce((acc, r) => {
+    const st = (r.state || '').trim();
+    if (st) acc[st] = (acc[st] || 0) + 1;
+    return acc;
+  }, {});
+  const stateOptions = Object.keys(stateCounts).sort();
+
+  const matchesStateAndMat = (r) => {
+    const matchState = stateFilter === 'All' || (r.state || '').toLowerCase() === stateFilter.toLowerCase();
+    const matchMat =
+      matFilter === 'All materials' ||
+      r.materials_accepted?.toLowerCase().includes(matFilter.toLowerCase());
+    return matchState && matchMat;
   };
 
   const nearbyRecyclers = userLocation
@@ -142,15 +163,21 @@ export default function FindRecyclersPage() {
           ...r,
           distanceKm: haversineKm(userLocation.lat, userLocation.lng, Number(r.lat), Number(r.lng)),
         }))
-        .filter((r) => {
-          const matchRadius = r.distanceKm <= radiusKm;
-          const matchMat =
-            matFilter === 'All materials' ||
-            r.materials_accepted?.toLowerCase().includes(matFilter.toLowerCase());
-          return matchRadius && matchMat;
-        })
+        .filter((r) => r.distanceKm <= radiusKm && matchesStateAndMat(r))
         .sort((a, b) => a.distanceKm - b.distanceKm)
+    : browseDirectory || stateFilter !== 'All'
+    ? recyclers.filter(matchesStateAndMat)
     : [];
+
+  const showResults = Boolean(userLocation) || browseDirectory || stateFilter !== 'All';
+  const mapRecyclers = (() => {
+    const cap = nearbyRecyclers.slice(0, 60);
+    if (selectedId && !cap.some((r) => String(r.id) === String(selectedId))) {
+      const sel = nearbyRecyclers.find((r) => String(r.id) === String(selectedId));
+      if (sel) cap.push(sel);
+    }
+    return cap;
+  })();
 
   return (
     <div className="min-h-screen flex flex-col bg-[#FAFAFC]">
@@ -166,7 +193,7 @@ export default function FindRecyclersPage() {
               Find your recycling connection.
             </h1>
             <p className="mt-1.5 text-xs text-[#6B7280]">
-              Verified businesses and service areas. Compare material fit before requesting a quote.
+              {recyclers.length > 0 ? `${recyclers.length} verified & SPCB/PCC authorised recyclers across ${stateOptions.length || 22} Indian states.` : 'Verified businesses and service areas. Compare material fit before requesting a quote.'}
             </p>
           </div>
 
@@ -178,31 +205,49 @@ export default function FindRecyclersPage() {
                   <MapPin className="w-4 h-4 text-[#6C47FF]" />
                   {userLocation
                     ? `Showing approved recyclers near ${userLocation.label}`
-                    : 'Enter or share your location to see nearby approved recyclers'}
+                    : stateFilter !== 'All'
+                    ? `Showing SPCB/PCC authorised recyclers in ${stateFilter}`
+                    : browseDirectory
+                    ? `Showing all ${nearbyRecyclers.length} SPCB/PCC authorised recyclers across India`
+                    : 'Enter location, select a state, or share GPS to view authorised recyclers'}
                 </div>
                 <p className="text-[11px] text-[#6B7280] mt-0.5">
-                  Only SPCB/PCC approved recyclers within your selected distance are shown.
+                  Includes {recyclers.length || 569}+ CPCB / SPCB / PCC authorised e-waste dismantlers &amp; recyclers.
                 </p>
               </div>
-              <button
-                type="button"
-                onClick={requestGpsLocation}
-                disabled={locating}
-                className="kc-btn-primary !text-xs !py-2.5 !px-4 shrink-0 inline-flex items-center gap-2"
-              >
-                <LocateFixed className="w-3.5 h-3.5" />
-                {locating ? 'Locating…' : 'Use my current location'}
-              </button>
+              <div className="flex flex-wrap items-center gap-2 shrink-0">
+                <button
+                  type="button"
+                  onClick={() => {
+                    setUserLocation(null);
+                    setStateFilter('All');
+                    setBrowseDirectory(true);
+                    setSelectedId(null);
+                  }}
+                  className="kc-btn-outline !text-xs !py-2.5 !px-3.5"
+                >
+                  Browse All {recyclers.length || 569} Authorised
+                </button>
+                <button
+                  type="button"
+                  onClick={requestGpsLocation}
+                  disabled={locating}
+                  className="kc-btn-primary !text-xs !py-2.5 !px-4 inline-flex items-center gap-2"
+                >
+                  <LocateFixed className="w-3.5 h-3.5" />
+                  {locating ? 'Locating…' : 'Use my current location'}
+                </button>
+              </div>
             </div>
 
-            <form onSubmit={handleSearchLocation} className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3">
+            <form onSubmit={handleSearchLocation} className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-5 gap-3">
               <div className="lg:col-span-2 flex items-center bg-white rounded-xl border border-[#E5E7EB] px-3 py-2 focus-within:border-[#6C47FF]">
                 <Search className="w-4 h-4 text-[#9CA3AF] mr-2 shrink-0" />
                 <input
                   type="text"
                   value={locationInput}
                   onChange={(e) => setLocationInput(e.target.value)}
-                  placeholder="Enter your city, area, or 6-digit pincode…"
+                  placeholder="Enter city, state, facility name, or pincode…"
                   className="w-full text-xs font-medium text-[#111827] focus:outline-none bg-transparent"
                 />
                 <button
@@ -212,6 +257,30 @@ export default function FindRecyclersPage() {
                 >
                   Find
                 </button>
+              </div>
+
+              <div className="bg-white rounded-xl border border-[#E5E7EB] px-3 py-2">
+                <div className="text-[10px] font-semibold text-[#6B7280]">State / UT</div>
+                <select
+                  value={stateFilter}
+                  onChange={(e) => {
+                    const nextState = e.target.value;
+                    setStateFilter(nextState);
+                    if (nextState !== 'All') {
+                      setUserLocation(null);
+                      setBrowseDirectory(true);
+                    }
+                    setSelectedId(null);
+                  }}
+                  className="w-full text-xs font-medium text-[#111827] focus:outline-none bg-transparent"
+                >
+                  <option value="All">All States ({recyclers.length})</option>
+                  {stateOptions.map((st) => (
+                    <option key={st} value={st}>
+                      {st} ({stateCounts[st]})
+                    </option>
+                  ))}
+                </select>
               </div>
 
               <div className="bg-white rounded-xl border border-[#E5E7EB] px-3 py-2">
@@ -263,6 +332,7 @@ export default function FindRecyclersPage() {
                   key={c.label}
                   type="button"
                   onClick={() => {
+                    setStateFilter('All');
                     setUserLocation({ lat: c.lat, lng: c.lng, label: c.label });
                     setLocationInput(c.label);
                     setLocationError('');
@@ -281,37 +351,53 @@ export default function FindRecyclersPage() {
           </div>
 
           {/* Profiles + 3D Map Split */}
-          {!userLocation ? (
+          {!showResults ? (
             <div className="kc-card p-10 text-center space-y-4">
               <div className="w-12 h-12 rounded-2xl bg-[#F5F3FF] text-[#6C47FF] flex items-center justify-center mx-auto">
                 <Navigation className="w-6 h-6" />
               </div>
-              <h2 className="text-lg font-bold text-[#111827]">Share your location to view nearby recyclers</h2>
+              <h2 className="text-lg font-bold text-[#111827]">Share your location or select a state</h2>
               <p className="text-xs text-[#6B7280] max-w-md mx-auto leading-relaxed">
-                We only display SPCB/PCC approved recyclers near your location. Click &ldquo;Use my current location&rdquo; or search your city/pincode above.
+                Explore {recyclers.length || 569}+ CPCB / SPCB / PCC authorised recyclers across India. Allow GPS, pick a state above, or browse all authorised hubs.
               </p>
-              <button
-                type="button"
-                onClick={requestGpsLocation}
-                className="kc-btn-primary !text-xs inline-flex items-center gap-2"
-              >
-                <LocateFixed className="w-4 h-4" />
-                Allow Location Access
-              </button>
+              <div className="flex flex-wrap items-center justify-center gap-3">
+                <button
+                  type="button"
+                  onClick={requestGpsLocation}
+                  className="kc-btn-primary !text-xs inline-flex items-center gap-2"
+                >
+                  <LocateFixed className="w-4 h-4" />
+                  Allow Location Access
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setUserLocation(null);
+                    setBrowseDirectory(true);
+                  }}
+                  className="kc-btn-outline !text-xs"
+                >
+                  Browse All {recyclers.length || 569} Authorised Recyclers
+                </button>
+              </div>
             </div>
           ) : (
             <div>
               <h2 className="text-base font-bold text-[#111827] mb-4">
-                {nearbyRecyclers.length} approved recycler{nearbyRecyclers.length === 1 ? '' : 's'} within {radiusKm} km of {userLocation.label}
+                {userLocation
+                  ? `${nearbyRecyclers.length} approved recycler${nearbyRecyclers.length === 1 ? '' : 's'} within ${radiusKm} km of ${userLocation.label}`
+                  : stateFilter !== 'All'
+                  ? `${nearbyRecyclers.length} SPCB/PCC authorised recycler${nearbyRecyclers.length === 1 ? '' : 's'} in ${stateFilter}`
+                  : `${nearbyRecyclers.length} SPCB/PCC authorised recyclers across India`}
               </h2>
               <div className="grid grid-cols-1 lg:grid-cols-12 gap-6 items-start">
-                <div className="lg:col-span-5 space-y-4">
+                <div className="lg:col-span-5 space-y-4 max-h-[600px] overflow-y-auto pr-1">
                   {nearbyRecyclers.length === 0 && (
                     <div className="kc-card p-6 text-center space-y-3">
                       <p className="text-xs text-[#6B7280]">
-                        No approved recyclers found within {radiusKm} km of {userLocation.label}.
+                        No approved recyclers found{userLocation ? ` within ${radiusKm} km of ${userLocation.label}` : ''}.
                       </p>
-                      {radiusKm < 500 && (
+                      {userLocation && radiusKm < 500 && (
                         <button
                           type="button"
                           onClick={() => setRadiusKm(radiusKm < 250 ? 250 : 500)}
@@ -334,9 +420,15 @@ export default function FindRecyclersPage() {
                       >
                         <div className="flex items-start justify-between gap-2">
                           <h3 className="text-base font-bold text-[#111827]">{rec.business_name || rec.name}</h3>
-                          <span className="shrink-0 text-[11px] font-bold px-2.5 py-0.5 rounded-full bg-[#ECFDF5] text-[#059669]">
-                            {rec.distanceKm.toFixed(1)} km away
-                          </span>
+                          {typeof rec.distanceKm === 'number' ? (
+                            <span className="shrink-0 text-[11px] font-bold px-2.5 py-0.5 rounded-full bg-[#ECFDF5] text-[#059669]">
+                              {rec.distanceKm.toFixed(1)} km away
+                            </span>
+                          ) : (
+                            <span className="shrink-0 text-[11px] font-bold px-2.5 py-0.5 rounded-full bg-[#F5F3FF] text-[#6C47FF]">
+                              {rec.state}
+                            </span>
+                          )}
                         </div>
                         <div className="flex flex-wrap items-center gap-2 mt-1">
                           <span className="text-[11px] font-bold px-2 py-0.5 rounded-full bg-[#ECFDF5] text-[#047857] border border-[#A7F3D0]">
@@ -385,10 +477,10 @@ export default function FindRecyclersPage() {
                     }
                   >
                     <RecyclerMap3D
-                      recyclers={nearbyRecyclers}
+                      recyclers={mapRecyclers}
                       selectedRecyclerId={selectedId}
                       onSelectRecycler={(r) => setSelectedId(r.id)}
-                      externalUserCoords={[userLocation.lng, userLocation.lat]}
+                      externalUserCoords={userLocation ? [userLocation.lng, userLocation.lat] : null}
                       heightClass="h-[430px]"
                     />
                   </Suspense>

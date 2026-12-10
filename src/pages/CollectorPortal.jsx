@@ -1,4 +1,5 @@
 import React, { Suspense, lazy, useEffect, useState } from 'react';
+import { useSearchParams } from 'react-router-dom';
 import {
   Award,
   Bell,
@@ -51,9 +52,19 @@ const NAV = [
 
 export default function CollectorPortal() {
   const { user, updateProfile, logout, deleteAccount } = useAuth();
+  const [searchParams, setSearchParams] = useSearchParams();
   const [confirmDelete, setConfirmDelete] = useState(false);
   const [deletingAcc, setDeletingAcc] = useState(false);
-  const [tab, setTab] = useState('overview');
+  const initialTab = NAV.some((n) => n.id === searchParams.get('tab')) ? searchParams.get('tab') : 'overview';
+  const [tab, setTabState] = useState(initialTab);
+  const setTab = (nextTab) => {
+    const resolved = NAV.some((n) => n.id === nextTab) ? nextTab : 'overview';
+    setTabState(resolved);
+    const next = new URLSearchParams(searchParams);
+    if (resolved === 'overview') next.delete('tab');
+    else next.set('tab', resolved);
+    setSearchParams(next, { replace: true });
+  };
   const [materials, setMaterials] = useState([]);
   const [pickups, setPickups] = useState([]);
   const [recyclers, setRecyclers] = useState([]);

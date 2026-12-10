@@ -76,20 +76,53 @@ export function WasteMarketplaceContent() {
   const chatEndRef = useRef(null);
   const chatVersionRef = useRef(0);
 
-  const loadListings = () => {
-    apiFetch('/listings')
-      .then((d) => {
-        const list = d.listings || [];
-        setListings(list);
-        const requestedId = searchParams.get('listing');
-        if (requestedId) {
-          const matched = list.find((item) => String(item.id) === String(requestedId));
-          if (matched) {
-            setDetailItem(matched);
+  const loadListings = async () => {
+    try {
+      const d = await apiFetch('/listings');
+      const serverList = d.listings || [];
+      const isEphemeral = Boolean(d.ephemeral);
+      let finalList = serverList;
+
+      if (isEphemeral) {
+        try {
+          const cached = JSON.parse(sessionStorage.getItem('kc_listings_ephemeral') || '[]');
+          const seen = new Set(serverList.map((l) => String(l.code || l.id)));
+          const extras = (Array.isArray(cached) ? cached : []).filter((l) => l && !seen.has(String(l.code || l.id)));
+          finalList = [...extras, ...serverList];
+        } catch {
+          // ignore storage errors
+        }
+      } else {
+        try {
+          sessionStorage.removeItem('kc_listings_ephemeral');
+        } catch {
+          // ignore
+        }
+      }
+
+      const requestedId = searchParams.get('listing');
+      if (requestedId) {
+        let matched = finalList.find((item) => String(item.id) === String(requestedId));
+        if (!matched) {
+          try {
+            const single = await apiFetch(`/listings/${requestedId}`);
+            if (single?.listing) {
+              matched = single.listing;
+              finalList = [matched, ...finalList.filter((item) => String(item.id) !== String(matched.id))];
+            }
+          } catch {
+            // ignore 404 if deleted
           }
         }
-      })
-      .catch(() => {});
+        if (matched) {
+          setDetailItem(matched);
+        }
+      }
+
+      setListings(finalList);
+    } catch {
+      // ignore initial transient errors
+    }
   };
 
   useEffect(() => {
@@ -204,23 +237,36 @@ export function WasteMarketplaceContent() {
   const handlePhotoUpload = (e) => {
     const file = e.target.files?.[0];
     if (!file) return;
+    setModalError('');
     const img = new Image();
     const objectUrl = URL.createObjectURL(file);
     img.onload = () => {
-      const maxDim = 900;
+      const maxDim = 720;
       const scale = Math.min(1, maxDim / Math.max(img.width, img.height));
       const canvas = document.createElement('canvas');
       canvas.width = Math.max(1, Math.round(img.width * scale));
       canvas.height = Math.max(1, Math.round(img.height * scale));
       const ctx = canvas.getContext('2d');
       ctx.drawImage(img, 0, 0, canvas.width, canvas.height);
-      setPhotoData(canvas.toDataURL('image/jpeg', 0.78));
+      const compressed = canvas.toDataURL('image/jpeg', 0.72);
+      if (compressed.length > 1_500_000) {
+        setModalError('Photo is too large after compression. Please attach a smaller image.');
+      } else {
+        setPhotoData(compressed);
+      }
       URL.revokeObjectURL(objectUrl);
     };
     img.onerror = () => {
       URL.revokeObjectURL(objectUrl);
       const reader = new FileReader();
-      reader.onload = () => setPhotoData(String(reader.result || ''));
+      reader.onload = () => {
+        const result = String(reader.result || '');
+        if (result.length > 1_500_000) {
+          setModalError('Selected image format/size is too large. Please use a JPG/PNG under 1 MB.');
+        } else {
+          setPhotoData(result);
+        }
+      };
       reader.readAsDataURL(file);
     };
     img.src = objectUrl;
@@ -342,12 +388,22 @@ export function WasteMarketplaceContent() {
           data.listing,
           ...prev.filter((item) => String(item.id) !== String(data.listing.id)),
         ]);
+        try {
+          const prevCache = JSON.parse(sessionStorage.getItem('kc_listings_ephemeral') || '[]');
+          const nextCache = [
+            data.listing,
+            ...(Array.isArray(prevCache) ? prevCache.filter((item) => String(item.code || item.id) !== String(data.listing.code || data.listing.id)) : []),
+          ].slice(0, 20);
+          sessionStorage.setItem('kc_listings_ephemeral', JSON.stringify(nextCache));
+        } catch {
+          // ignore
+        }
       }
       setShowPostModal(false);
       setTitle('');
       setDescription('');
       setPhotoData('');
-      loadListings();
+      await loadListings();
       window.dispatchEvent(new Event('kc:notifications-refresh'));
       notify('Your waste listing is live! Interested collectors & recyclers can now respond.');
     } catch (err) {
