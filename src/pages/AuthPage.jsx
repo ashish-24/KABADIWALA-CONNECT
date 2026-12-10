@@ -77,6 +77,8 @@ export default function AuthPage() {
   const [resendTimer, setResendTimer] = useState(28);
   const [otpInfo, setOtpInfo] = useState(null);
   const [sendingOtp, setSendingOtp] = useState(false);
+  const [otpPurpose, setOtpPurpose] = useState('register'); // 'register' | 'login'
+  const [loginChallengeToken, setLoginChallengeToken] = useState('');
 
   // Setup step 3 (collector/household)
   const [selectedMats, setSelectedMats] = useState(['Circuit Boards', 'Copper Cables', 'Aluminium']);
@@ -103,7 +105,7 @@ export default function AuthPage() {
   const [error, setError] = useState('');
   const [loading, setLoading] = useState(false);
 
-  const { login, register, updateProfile } = useAuth();
+  const { login, verifyLoginOtp, register, updateProfile } = useAuth();
   const { t } = useLanguage();
   const navigate = useNavigate();
 
@@ -165,6 +167,8 @@ export default function AuthPage() {
     }
     setLoading(true);
     try {
+      setOtpPurpose('register');
+      setLoginChallengeToken('');
       const sent = await sendOtpToEmail(email, name, { checkAvailability: true });
       if (sent) {
         setStep('otp');
@@ -172,6 +176,31 @@ export default function AuthPage() {
     } finally {
       setLoading(false);
     }
+  };
+
+  const resendActiveOtp = async () => {
+    if (otpPurpose === 'login') {
+      setError('');
+      setSendingOtp(true);
+      try {
+        const data = await apiFetch('/auth/resend-login-otp', {
+          method: 'POST',
+          body: JSON.stringify({
+            email: email.trim(),
+            loginChallengeToken,
+          }),
+        });
+        setOtpInfo(data);
+        setOtp(['', '', '', '', '', '']);
+        setResendTimer(28);
+      } catch (err) {
+        setError(err.message);
+      } finally {
+        setSendingOtp(false);
+      }
+      return;
+    }
+    await sendOtpToEmail(email, name, { checkAvailability: true });
   };
 
   const handleVerifyOtp = async (e) => {
@@ -184,6 +213,17 @@ export default function AuthPage() {
     }
     setLoading(true);
     try {
+      if (otpPurpose === 'login') {
+        const user = await verifyLoginOtp({
+          email: email.trim(),
+          code,
+          otpToken: otpInfo?.otpToken,
+          loginChallengeToken,
+        });
+        redirectByRole(user.role);
+        return;
+      }
+
       const verifyData = await apiFetch('/auth/verify-otp', {
         method: 'POST',
         body: JSON.stringify({
@@ -273,21 +313,19 @@ export default function AuthPage() {
     setError('');
     setLoading(true);
     try {
-      const user = await login(email, password);
-      redirectByRole(user.role);
-    } catch (err) {
-      setError(err.message);
-    } finally {
-      setLoading(false);
-    }
-  };
-
-  const handleQuickDemo = async (demoEmail) => {
-    setError('');
-    setLoading(true);
-    try {
-      const user = await login(demoEmail, 'Kabadiwala@123');
-      redirectByRole(user.role);
+      const res = await login(email, password);
+      if (res?.otpRequired) {
+        setOtpPurpose('login');
+        setLoginChallengeToken(res.loginChallengeToken || '');
+        setOtpInfo(res);
+        setOtp(['', '', '', '', '', '']);
+        setResendTimer(28);
+        setStep('otp');
+        return;
+      }
+      if (res?.user) {
+        redirectByRole(res.user.role);
+      }
     } catch (err) {
       setError(err.message);
     } finally {
@@ -408,17 +446,6 @@ export default function AuthPage() {
                 Sign In
               </button>
             </div>
-
-            <div className="mt-8 pt-6 border-t border-[#ECEAF5]">
-              <div className="text-[11px] font-bold uppercase tracking-wider text-[#6B7280] mb-2.5">
-                Quick Demo Access (1-Click)
-              </div>
-              <div className="grid grid-cols-3 gap-2">
-                <button type="button" onClick={() => handleQuickDemo('asha@kabadiwalaconnect.in')} className="kc-btn-outline !text-xs !py-2">Collector</button>
-                <button type="button" onClick={() => handleQuickDemo('rohan@kabadiwalaconnect.in')} className="kc-btn-outline !text-xs !py-2">Household</button>
-                <button type="button" onClick={() => handleQuickDemo('recycler@kabadiwalaconnect.in')} className="kc-btn-outline !text-xs !py-2">Recycler</button>
-              </div>
-            </div>
           </div>
         )}
 
@@ -509,9 +536,11 @@ export default function AuthPage() {
           <form onSubmit={handleVerifyOtp} className="space-y-5">
             <div>
               <div className="text-[11px] font-bold uppercase tracking-widest text-[#6C47FF]">
-                {role.toUpperCase()} · STEP 2 OF 3
+                {otpPurpose === 'login' ? 'SIGN IN · OTP VERIFICATION' : `${role.toUpperCase()} · STEP 2 OF 3`}
               </div>
-              <h2 className="mt-1 text-2xl font-extrabold text-[#111827]">Verify your Gmail</h2>
+              <h2 className="mt-1 text-2xl font-extrabold text-[#111827]">
+                {otpPurpose === 'login' ? 'Verify your email to sign in' : 'Verify your Gmail'}
+              </h2>
               <p className="mt-1 text-xs text-[#6B7280]">
                 Enter the 6-digit verification code sent to <strong>{email}</strong>.
               </p>
@@ -572,11 +601,15 @@ export default function AuthPage() {
             </div>
 
             <div className="flex items-center gap-3">
-              <button type="button" onClick={() => goToStep('register')} className="kc-btn-outline !text-xs">
-                Change email
+              <button
+                type="button"
+                onClick={() => goToStep(otpPurpose === 'login' ? 'login' : 'register')}
+                className="kc-btn-outline !text-xs"
+              >
+                {otpPurpose === 'login' ? 'Back to Sign In' : 'Change email'}
               </button>
               <button type="submit" disabled={loading || sendingOtp} className="kc-btn-primary !text-xs">
-                {loading ? 'Verifying…' : 'Verify code'}
+                {loading ? 'Verifying…' : otpPurpose === 'login' ? 'Verify & Sign In' : 'Verify code'}
               </button>
             </div>
 
@@ -585,7 +618,7 @@ export default function AuthPage() {
               <button
                 type="button"
                 disabled={resendTimer > 0 || sendingOtp}
-                onClick={() => sendOtpToEmail(email, name, { checkAvailability: true })}
+                onClick={resendActiveOtp}
                 className="px-3 py-1.5 rounded-lg bg-[#EDE9FE] text-[#6C47FF] font-semibold disabled:opacity-50"
               >
                 {sendingOtp ? 'Sending…' : 'Resend code'}
@@ -815,7 +848,7 @@ export default function AuthPage() {
                   required
                   value={email}
                   onChange={(e) => setEmail(e.target.value)}
-                  placeholder={loginRoleTab === 'admin' ? 'Enter your private Admin ID' : 'asha@kabadiwalaconnect.in'}
+                  placeholder={loginRoleTab === 'admin' ? 'Enter your private Admin ID' : 'you@gmail.com'}
                 />
               </div>
 
@@ -847,19 +880,9 @@ export default function AuthPage() {
               </div>
 
               <button type="submit" disabled={loading} className="kc-btn-primary !px-6 !py-2.5 !text-xs">
-                {loading ? 'Signing in…' : 'Sign In'}
+                {loading ? 'Sending OTP…' : 'Sign In'}
               </button>
             </form>
-
-            {loginRoleTab !== 'admin' && (
-              <div className="rounded-xl bg-[#F5F3FF] border border-[#E4DFFB] p-4">
-                <div className="text-xs font-bold text-[#111827] mb-2">1-Click Demo Sign In (Password: Kabadiwala@123)</div>
-                <div className="grid grid-cols-2 gap-2">
-                  <button type="button" onClick={() => handleQuickDemo('asha@kabadiwalaconnect.in')} className="kc-btn-outline !text-xs !py-1.5 bg-white">Collector</button>
-                  <button type="button" onClick={() => handleQuickDemo('recycler@kabadiwalaconnect.in')} className="kc-btn-outline !text-xs !py-1.5 bg-white">Recycler</button>
-                </div>
-              </div>
-            )}
 
             <button type="button" onClick={() => goToStep('role')} className="kc-btn-outline !text-xs">
               New here? Create an account

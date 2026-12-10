@@ -204,11 +204,28 @@ export async function initDatabase() {
     }
   }
 
-  // Seed SPCB/PCC authorized E-Waste dismantlers & recyclers (idempotent)
+  // Seed a small curated subset of SPCB/PCC authorized recyclers (leave only a few representative hubs)
+  const featuredCities = ['New Delhi', 'Mumbai', 'Hyderabad', 'Chennai'];
+  const featuredRecyclers = [];
+  for (const city of featuredCities) {
+    const match = AUTHORIZED_RECYCLERS.find((r) => r[2] === city);
+    if (match) featuredRecyclers.push(match);
+  }
+  const keptSpcbEmails = featuredRecyclers.map((_, i) => `spcb-rec-${i + 1}@kabadiwalaconnect.in`);
+  if (keptSpcbEmails.length > 0) {
+    const placeholders = keptSpcbEmails.map(() => '?').join(', ');
+    await db.execute({
+      sql: `DELETE FROM users WHERE email LIKE 'spcb-rec-%' AND email NOT IN (${placeholders})`,
+      args: keptSpcbEmails,
+    });
+  }
+  const existingSpcb = await db.execute("SELECT email FROM users WHERE email LIKE 'spcb-rec-%'");
+  const existingSpcbSet = new Set(existingSpcb.rows.map((r) => r.email));
   const spcbHash = bcrypt.hashSync('Kabadiwala@123', 10);
-  for (let i = 0; i < AUTHORIZED_RECYCLERS.length; i++) {
-    const [businessName, address, city, state, pincode, capacityMta, lat, lng] = AUTHORIZED_RECYCLERS[i];
+  for (let i = 0; i < featuredRecyclers.length; i++) {
     const email = `spcb-rec-${i + 1}@kabadiwalaconnect.in`;
+    if (existingSpcbSet.has(email)) continue;
+    const [businessName, address, city, state, pincode, capacityMta, lat, lng] = featuredRecyclers[i];
     await db.execute({
       sql: `INSERT OR IGNORE INTO users
             (name, email, phone, password_hash, role, business_name, city, pincode, materials_accepted, state, address, capacity_mta, lat, lng, verified_status)

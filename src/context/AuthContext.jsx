@@ -24,6 +24,19 @@ export function AuthProvider({ children }) {
       method: 'POST',
       body: JSON.stringify({ email, password }),
     });
+    if (data.otpRequired) {
+      return data;
+    }
+    setToken(data.token);
+    setUser(data.user);
+    return { user: data.user };
+  };
+
+  const verifyLoginOtp = async ({ email, code, otpToken, loginChallengeToken }) => {
+    const data = await apiFetch('/auth/login-verify', {
+      method: 'POST',
+      body: JSON.stringify({ email, code, otpToken, loginChallengeToken }),
+    });
     setToken(data.token);
     setUser(data.user);
     return data.user;
@@ -60,7 +73,7 @@ export function AuthProvider({ children }) {
   };
 
   return (
-    <AuthContext.Provider value={{ user, loading, login, register, logout, updateProfile, deleteAccount }}>
+    <AuthContext.Provider value={{ user, loading, login, verifyLoginOtp, register, logout, updateProfile, deleteAccount }}>
       {children}
     </AuthContext.Provider>
   );
