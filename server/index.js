@@ -1424,6 +1424,7 @@ app.post('/api/disputes', authMiddleware, async (req, res) => {
 
 // Open Waste Marketplace Listings
 app.get('/api/listings', async (_req, res) => {
+  res.set('Cache-Control', 'no-store');
   try {
     const listingsRes = await db.execute('SELECT * FROM waste_listings ORDER BY id DESC');
     const offersRes = await db.execute('SELECT * FROM waste_offers ORDER BY id DESC');
@@ -1462,6 +1463,9 @@ app.post('/api/listings', authMiddleware, async (req, res) => {
     }
     const code = `KC-WL-${Math.floor(2000 + Math.random() * 8000)}`;
     const priceVal = listing_type === 'free' ? 0 : Math.max(0, Number(asking_price) || 0);
+    const posterRow = await db.execute({ sql: 'SELECT name, business_name, role FROM users WHERE id = ?', args: [req.user.id] });
+    const posterName = posterRow.rows[0]?.business_name || posterRow.rows[0]?.name || req.user.name || 'Member';
+    const posterRole = posterRow.rows[0]?.role || req.user.role || 'collector';
 
     const result = await db.execute({
       sql: `INSERT INTO waste_listings (code, poster_id, poster_email, poster_name, poster_role, title, material_category, weight_kg, unit, asking_price, listing_type, city, pincode, area, description, photo_data, status)
@@ -1470,19 +1474,19 @@ app.post('/api/listings', authMiddleware, async (req, res) => {
         code,
         req.user.id,
         normalizeEmail(req.user.email),
-        req.user.name,
-        req.user.role,
-        title,
-        material_category,
+        posterName,
+        posterRole,
+        String(title),
+        String(material_category),
         Number(weight_kg),
-        unit,
+        String(unit || 'kg'),
         priceVal,
-        listing_type,
-        city,
-        pincode,
-        area,
-        description,
-        photo_data,
+        String(listing_type || 'sell'),
+        String(city || 'Bengaluru'),
+        String(pincode || '560038'),
+        String(area || 'Indiranagar'),
+        String(description || ''),
+        String(photo_data || ''),
       ],
     });
 
@@ -1558,6 +1562,7 @@ app.patch('/api/listings/:id/complete', authMiddleware, async (req, res) => {
 
 // Real-Time Listing Chat Messages
 app.get('/api/listings/:id/messages', async (req, res) => {
+  res.set('Cache-Control', 'no-store');
   try {
     const listingId = Number(req.params.id);
     const result = await db.execute({
@@ -1698,6 +1703,7 @@ app.post('/api/classify-scrap', async (req, res) => {
 
 // Notifications Feed: Chat/Offers (recipient-only), New Products (other users), & Live Price Hikes/Drops
 app.get('/api/notifications', async (req, res) => {
+  res.set('Cache-Control', 'no-store');
   try {
     let currentUser = null;
     const authHeader = req.headers.authorization || '';

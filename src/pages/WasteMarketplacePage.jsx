@@ -321,7 +321,7 @@ export function WasteMarketplaceContent() {
     setModalError('');
     setPosting(true);
     try {
-      await apiFetch('/listings', {
+      const data = await apiFetch('/listings', {
         method: 'POST',
         body: JSON.stringify({
           title,
@@ -337,6 +337,12 @@ export function WasteMarketplaceContent() {
           photo_data: photoData,
         }),
       });
+      if (data?.listing) {
+        setListings((prev) => [
+          data.listing,
+          ...prev.filter((item) => String(item.id) !== String(data.listing.id)),
+        ]);
+      }
       setShowPostModal(false);
       setTitle('');
       setDescription('');
@@ -404,10 +410,10 @@ export function WasteMarketplaceContent() {
     if (query.trim()) {
       const q = query.toLowerCase();
       return (
-        l.title.toLowerCase().includes(q) ||
-        l.material_category.toLowerCase().includes(q) ||
-        l.area.toLowerCase().includes(q) ||
-        l.pincode.includes(q)
+        String(l.title || '').toLowerCase().includes(q) ||
+        String(l.material_category || '').toLowerCase().includes(q) ||
+        String(l.area || '').toLowerCase().includes(q) ||
+        String(l.pincode || '').includes(q)
       );
     }
     return true;
