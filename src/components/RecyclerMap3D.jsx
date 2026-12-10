@@ -1,7 +1,10 @@
 import React, { useEffect, useRef, useState } from 'react';
 import * as maplibregl from 'maplibre-gl';
+import maplibreWorkerUrl from 'maplibre-gl/dist/maplibre-gl-worker.mjs?url';
 import 'maplibre-gl/dist/maplibre-gl.css';
 import { Layers, LocateFixed, MapPin, Navigation, Plus, Minus, Search, Route } from 'lucide-react';
+
+maplibregl.setWorkerUrl(maplibreWorkerUrl);
 
 const PINCODE_COORDS = {
   '560038': [77.6408, 12.9784], // Indiranagar, Bengaluru

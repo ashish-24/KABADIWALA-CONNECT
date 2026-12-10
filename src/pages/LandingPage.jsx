@@ -1,4 +1,4 @@
-import React, { useEffect, useState } from 'react';
+import React, { Suspense, lazy, useEffect, useRef, useState } from 'react';
 import { Link } from 'react-router-dom';
 import {
   CheckCircle2,
@@ -27,12 +27,13 @@ import {
 import Navbar from '../components/Navbar';
 import Footer from '../components/Footer';
 import HeroIllustration from '../components/HeroIllustration';
-import RecyclerMap3D from '../components/RecyclerMap3D';
 import PriceTrendBadge from '../components/PriceTrendBadge';
 import { apiFetch } from '../lib/api';
 import { getRecyclerLatLng, haversineKm } from '../lib/geo';
 import { extractImageVisualFeatures } from '../lib/scrapClassifier';
 import { useLanguage } from '../context/LanguageContext';
+
+const RecyclerMap3D = lazy(() => import('../components/RecyclerMap3D'));
 
 const ICON_MAP = {
   cable: Cable,
@@ -102,6 +103,28 @@ export default function LandingPage() {
   const [photoGuess, setPhotoGuess] = useState(null);
   const [classifyingPhoto, setClassifyingPhoto] = useState(false);
   const [sloganIdx, setSloganIdx] = useState(0);
+  const [showMap, setShowMap] = useState(false);
+  const mapWrapperRef = useRef(null);
+
+  useEffect(() => {
+    if (showMap) return;
+    const el = mapWrapperRef.current;
+    if (!el || typeof IntersectionObserver === 'undefined') {
+      setShowMap(true);
+      return;
+    }
+    const obs = new IntersectionObserver(
+      (entries) => {
+        if (entries.some((entry) => entry.isIntersecting)) {
+          setShowMap(true);
+          obs.disconnect();
+        }
+      },
+      { rootMargin: '400px' }
+    );
+    obs.observe(el);
+    return () => obs.disconnect();
+  }, [showMap]);
 
   useEffect(() => {
     const t = setInterval(() => setSloganIdx((i) => (i + 1) % GOVT_HINDI_SLOGANS.length), 5000);
@@ -128,8 +151,10 @@ export default function LandingPage() {
   };
 
   useEffect(() => {
-    loadMaterials(true, compareRange, compareDate);
-    const timer = setInterval(() => loadMaterials(true, compareRange, compareDate), 30000);
+    loadMaterials(false, compareRange, compareDate);
+    const timer = setInterval(() => {
+      if (!document.hidden) loadMaterials(false, compareRange, compareDate);
+    }, 60000);
     return () => clearInterval(timer);
   }, [compareRange, compareDate]);
 
@@ -785,14 +810,28 @@ export default function LandingPage() {
               </div>
             </div>
 
-            <div className="lg:col-span-7">
-              <RecyclerMap3D
-                recyclers={filteredRecyclers}
-                selectedRecyclerId={selectedRecyclerId}
-                onSelectRecycler={(rec) => setSelectedRecyclerId(rec.id)}
-                externalUserCoords={userLocation ? [userLocation.lng, userLocation.lat] : null}
-                heightClass="h-[440px] lg:h-[490px]"
-              />
+            <div ref={mapWrapperRef} className="lg:col-span-7">
+              {showMap ? (
+                <Suspense
+                  fallback={
+                    <div className="kc-card h-[440px] lg:h-[490px] flex items-center justify-center text-xs font-semibold text-[#6B7280]">
+                      Loading interactive 3D map…
+                    </div>
+                  }
+                >
+                  <RecyclerMap3D
+                    recyclers={filteredRecyclers}
+                    selectedRecyclerId={selectedRecyclerId}
+                    onSelectRecycler={(rec) => setSelectedRecyclerId(rec.id)}
+                    externalUserCoords={userLocation ? [userLocation.lng, userLocation.lat] : null}
+                    heightClass="h-[440px] lg:h-[490px]"
+                  />
+                </Suspense>
+              ) : (
+                <div className="kc-card h-[440px] lg:h-[490px] flex items-center justify-center text-xs font-semibold text-[#6B7280]">
+                  Interactive 3D map loads automatically as you scroll here…
+                </div>
+              )}
             </div>
           </div>
         </div>

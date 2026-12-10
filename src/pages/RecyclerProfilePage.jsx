@@ -1,10 +1,11 @@
-import React, { useEffect, useState } from 'react';
+import React, { Suspense, lazy, useEffect, useState } from 'react';
 import { Link, useParams } from 'react-router-dom';
 import { Building2 } from 'lucide-react';
 import Navbar from '../components/Navbar';
 import Footer from '../components/Footer';
-import RecyclerMap3D from '../components/RecyclerMap3D';
 import { apiFetch } from '../lib/api';
+
+const RecyclerMap3D = lazy(() => import('../components/RecyclerMap3D'));
 
 export default function RecyclerProfilePage() {
   const { id } = useParams();
@@ -118,11 +119,19 @@ export default function RecyclerProfilePage() {
 
             {/* Right Column: 3D India Map + Price Reference Card (Image 3) */}
             <div className="lg:col-span-6 space-y-6">
-              <RecyclerMap3D
-                recyclers={recyclers.length ? recyclers : [recycler]}
-                selectedRecyclerId={recycler.id}
-                heightClass="h-[340px]"
-              />
+              <Suspense
+                fallback={
+                  <div className="kc-card h-[340px] flex items-center justify-center text-xs font-semibold text-[#6B7280]">
+                    Loading interactive 3D map…
+                  </div>
+                }
+              >
+                <RecyclerMap3D
+                  recyclers={recyclers.length ? recyclers : [recycler]}
+                  selectedRecyclerId={recycler.id}
+                  heightClass="h-[340px]"
+                />
+              </Suspense>
 
               <div className="kc-card p-6">
                 <div className="text-xs font-semibold text-[#6B7280]">Price reference · Circuit Boards</div>

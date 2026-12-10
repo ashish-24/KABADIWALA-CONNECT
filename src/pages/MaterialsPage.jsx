@@ -46,8 +46,10 @@ export default function MaterialsPage() {
   };
 
   useEffect(() => {
-    loadMaterials(true, compareRange, compareDate);
-    const timer = setInterval(() => loadMaterials(true, compareRange, compareDate), 30000);
+    loadMaterials(false, compareRange, compareDate);
+    const timer = setInterval(() => {
+      if (!document.hidden) loadMaterials(false, compareRange, compareDate);
+    }, 60000);
     return () => clearInterval(timer);
   }, [compareRange, compareDate]);
 

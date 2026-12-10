@@ -1,7 +1,9 @@
 import { createClient } from '@libsql/client';
-import bcrypt from 'bcryptjs';
 import dotenv from 'dotenv';
 import { AUTHORIZED_RECYCLERS } from './authorized_recyclers.js';
+
+// Precomputed bcrypt hash (rounds=10) for seed demo accounts ('Kabadiwala@123') to avoid cold-start CPU spikes
+const DEMO_PASSWORD_HASH = '$2a$10$9nmFLULg1wlup0nHhc7Fse/4TUbceBG6z6gq9kYw23w1atyE4zkqi';
 
 dotenv.config();
 
@@ -142,28 +144,47 @@ export async function initDatabase() {
       attempts INTEGER NOT NULL DEFAULT 0,
       updated_at TEXT NOT NULL DEFAULT (datetime('now'))
     )`,
+    `CREATE INDEX IF NOT EXISTS idx_users_role_active ON users(role, is_active)`,
+    `CREATE INDEX IF NOT EXISTS idx_pickups_seller ON pickups(seller_id)`,
+    `CREATE INDEX IF NOT EXISTS idx_pickups_recycler ON pickups(recycler_id)`,
+    `CREATE INDEX IF NOT EXISTS idx_offers_listing ON waste_offers(listing_id)`,
+    `CREATE INDEX IF NOT EXISTS idx_messages_listing ON listing_messages(listing_id)`,
+    `CREATE INDEX IF NOT EXISTS idx_listings_status ON waste_listings(status)`,
   ]);
 
-  // Safe schema migrations for existing SQLite/Turso databases
+  // Safe schema migrations for existing SQLite/Turso databases (only run missing columns)
+  const tableInfo = await db.execute('PRAGMA table_info(users)');
+  const existingCols = new Set(tableInfo.rows.map((r) => r.name));
   const userMigrations = [
-    "ALTER TABLE users ADD COLUMN state TEXT DEFAULT 'Karnataka'",
-    "ALTER TABLE users ADD COLUMN address TEXT DEFAULT ''",
-    'ALTER TABLE users ADD COLUMN capacity_mta REAL DEFAULT 0',
-    'ALTER TABLE users ADD COLUMN lat REAL',
-    'ALTER TABLE users ADD COLUMN lng REAL',
-    "ALTER TABLE users ADD COLUMN auth_license TEXT DEFAULT ''",
+    ['state', "ALTER TABLE users ADD COLUMN state TEXT DEFAULT 'Karnataka'"],
+    ['address', "ALTER TABLE users ADD COLUMN address TEXT DEFAULT ''"],
+    ['capacity_mta', 'ALTER TABLE users ADD COLUMN capacity_mta REAL DEFAULT 0'],
+    ['lat', 'ALTER TABLE users ADD COLUMN lat REAL'],
+    ['lng', 'ALTER TABLE users ADD COLUMN lng REAL'],
+    ['auth_license', "ALTER TABLE users ADD COLUMN auth_license TEXT DEFAULT ''"],
   ];
-  for (const sql of userMigrations) {
-    try {
-      await db.execute(sql);
-    } catch {
-      // Column already exists
+  for (const [col, sql] of userMigrations) {
+    if (!existingCols.has(col)) {
+      try {
+        await db.execute(sql);
+      } catch {
+        // Column already exists
+      }
     }
   }
 
-  // Seed materials if empty
-  const matCount = await db.execute('SELECT COUNT(*) as c FROM materials');
-  if (Number(matCount.rows[0].c) === 0) {
+  // Check seed counts in a single DB round-trip
+  const countsRes = await db.execute(`
+    SELECT
+      (SELECT COUNT(*) FROM materials) AS mat_c,
+      (SELECT COUNT(*) FROM users) AS user_c,
+      (SELECT COUNT(*) FROM pickups) AS pk_c,
+      (SELECT COUNT(*) FROM waste_listings) AS wl_c
+  `);
+  const counts = countsRes.rows[0];
+  const seedStatements = [];
+
+  if (Number(counts.mat_c) === 0) {
     const materials = [
       ['copper-wire', 'Copper Wire', 'Metals', 420, 500, 'kg', 3.2, 'Clean stripped copper cables, motors, and heavy copper utensils.', 'cable'],
       ['circuit-boards', 'Circuit Boards', 'E-Waste', 180, 350, 'kg', 4.5, 'Motherboards, server PCBs, RAM sticks, and electronic boards.', 'cpu'],
@@ -175,7 +196,7 @@ export async function initDatabase() {
       ['appliances', 'Appliances & Glass', 'E-Waste & Glass', 350, 1400, 'unit', 5.0, 'Laptops, washing machines, AC units, and bulk glass.', 'monitor'],
     ];
     for (const m of materials) {
-      await db.execute({
+      seedStatements.push({
         sql: `INSERT INTO materials (slug, name, category, min_price, max_price, unit, co2_per_kg, description, icon_name)
               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
         args: m,
@@ -183,20 +204,17 @@ export async function initDatabase() {
     }
   }
 
-  // Seed users if empty
-  const userCount = await db.execute('SELECT COUNT(*) as c FROM users');
-  if (Number(userCount.rows[0].c) === 0) {
-    const demoHash = bcrypt.hashSync('Kabadiwala@123', 10);
+  if (Number(counts.user_c) === 0) {
     const seedUsers = [
-      ['Asha Sharma', 'asha@kabadiwalaconnect.in', '+91 98765 11101', demoHash, 'collector', '', 'Bengaluru', '560038', 'Copper Wire, Circuit Boards, Paper', 'verified'],
-      ['Rohan Verma', 'rohan@kabadiwalaconnect.in', '+91 98765 11102', demoHash, 'household', '', 'Bengaluru', '560034', 'Newspaper, Plastic, E-Waste', 'verified'],
-      ['Pure Circular Materials', 'recycler@kabadiwalaconnect.in', '+91 98765 22201', demoHash, 'recycler', 'Pure Circular Materials', 'Bengaluru', '560038', 'Copper Wire, Circuit Boards, Aluminium, Batteries', 'verified'],
-      ['Loop Resource Hub', 'loop@kabadiwalaconnect.in', '+91 98765 22202', demoHash, 'recycler', 'Loop Resource Hub', 'Bengaluru', '560001', 'Cardboard & Paper, PET Plastic, Brass & Steel', 'pending'],
-      ['GreenGrid Recyclers', 'greengrid@kabadiwalaconnect.in', '+91 98765 22203', demoHash, 'recycler', 'GreenGrid Recyclers', 'Bengaluru', '560066', 'Appliances & Glass, Copper Wire, Aluminium', 'verified'],
-      ['Hub Admin', 'admin@kabadiwalaconnect.in', '+91 98765 00001', demoHash, 'admin', 'Kabadiwala Connect HQ', 'Bengaluru', '560038', 'All', 'verified'],
+      ['Asha Sharma', 'asha@kabadiwalaconnect.in', '+91 98765 11101', DEMO_PASSWORD_HASH, 'collector', '', 'Bengaluru', '560038', 'Copper Wire, Circuit Boards, Paper', 'verified'],
+      ['Rohan Verma', 'rohan@kabadiwalaconnect.in', '+91 98765 11102', DEMO_PASSWORD_HASH, 'household', '', 'Bengaluru', '560034', 'Newspaper, Plastic, E-Waste', 'verified'],
+      ['Pure Circular Materials', 'recycler@kabadiwalaconnect.in', '+91 98765 22201', DEMO_PASSWORD_HASH, 'recycler', 'Pure Circular Materials', 'Bengaluru', '560038', 'Copper Wire, Circuit Boards, Aluminium, Batteries', 'verified'],
+      ['Loop Resource Hub', 'loop@kabadiwalaconnect.in', '+91 98765 22202', DEMO_PASSWORD_HASH, 'recycler', 'Loop Resource Hub', 'Bengaluru', '560001', 'Cardboard & Paper, PET Plastic, Brass & Steel', 'pending'],
+      ['GreenGrid Recyclers', 'greengrid@kabadiwalaconnect.in', '+91 98765 22203', DEMO_PASSWORD_HASH, 'recycler', 'GreenGrid Recyclers', 'Bengaluru', '560066', 'Appliances & Glass, Copper Wire, Aluminium', 'verified'],
+      ['Hub Admin', 'admin@kabadiwalaconnect.in', '+91 98765 00001', DEMO_PASSWORD_HASH, 'admin', 'Kabadiwala Connect HQ', 'Bengaluru', '560038', 'All', 'verified'],
     ];
     for (const u of seedUsers) {
-      await db.execute({
+      seedStatements.push({
         sql: `INSERT INTO users (name, email, phone, password_hash, role, business_name, city, pincode, materials_accepted, verified_status)
               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
         args: u,
@@ -212,21 +230,21 @@ export async function initDatabase() {
     if (match) featuredRecyclers.push(match);
   }
   const keptSpcbEmails = featuredRecyclers.map((_, i) => `spcb-rec-${i + 1}@kabadiwalaconnect.in`);
-  if (keptSpcbEmails.length > 0) {
+  const existingSpcb = await db.execute("SELECT email FROM users WHERE email LIKE 'spcb-rec-%'");
+  const existingSpcbSet = new Set(existingSpcb.rows.map((r) => r.email));
+  const hasExtraSpcb = existingSpcb.rows.some((r) => !keptSpcbEmails.includes(r.email));
+  if (hasExtraSpcb && keptSpcbEmails.length > 0) {
     const placeholders = keptSpcbEmails.map(() => '?').join(', ');
-    await db.execute({
+    seedStatements.push({
       sql: `DELETE FROM users WHERE email LIKE 'spcb-rec-%' AND email NOT IN (${placeholders})`,
       args: keptSpcbEmails,
     });
   }
-  const existingSpcb = await db.execute("SELECT email FROM users WHERE email LIKE 'spcb-rec-%'");
-  const existingSpcbSet = new Set(existingSpcb.rows.map((r) => r.email));
-  const spcbHash = bcrypt.hashSync('Kabadiwala@123', 10);
   for (let i = 0; i < featuredRecyclers.length; i++) {
     const email = `spcb-rec-${i + 1}@kabadiwalaconnect.in`;
     if (existingSpcbSet.has(email)) continue;
     const [businessName, address, city, state, pincode, capacityMta, lat, lng] = featuredRecyclers[i];
-    await db.execute({
+    seedStatements.push({
       sql: `INSERT OR IGNORE INTO users
             (name, email, phone, password_hash, role, business_name, city, pincode, materials_accepted, state, address, capacity_mta, lat, lng, verified_status)
             VALUES (?, ?, ?, ?, 'recycler', ?, ?, ?, ?, ?, ?, ?, ?, ?, 'verified')`,
@@ -234,7 +252,7 @@ export async function initDatabase() {
         businessName,
         email,
         '+91 1800 120 4040',
-        spcbHash,
+        DEMO_PASSWORD_HASH,
         businessName,
         city,
         pincode,
@@ -248,9 +266,7 @@ export async function initDatabase() {
     });
   }
 
-  // Seed pickups if empty
-  const pickupCount = await db.execute('SELECT COUNT(*) as c FROM pickups');
-  if (Number(pickupCount.rows[0].c) === 0) {
+  if (Number(counts.pk_c) === 0) {
     const seedPickups = [
       ['KC-PK-1088', 1, 3, 2, 'Circuit Boards', 5.0, null, 900, 1750, 1450, null, 'UPI', '42, 12th Main, Indiranagar, Bengaluru', '560038', '2026-11-28', '10:00 AM - 12:00 PM', 'requested', 'Server motherboards & old router PCBs packed in box'],
       ['KC-PK-1087', 1, 3, 1, 'Copper Wire', 3.5, 3.5, 1470, 1750, 1610, 1610, 'UPI', '42, 12th Main, Indiranagar, Bengaluru', '560038', '2026-11-25', '02:00 PM - 04:00 PM', 'completed', 'Stripped copper coils from renovation'],
@@ -258,34 +274,30 @@ export async function initDatabase() {
       ['KC-PK-1085', 2, 5, 5, 'Cardboard & Paper', 18.0, null, 216, 324, 280, null, 'UPI', '18, 4th Block, Koramangala, Bengaluru', '560034', '2026-11-29', '09:00 AM - 11:00 AM', 'quoted', 'Flattened Amazon cartons & old newspapers'],
     ];
     for (const p of seedPickups) {
-      await db.execute({
+      seedStatements.push({
         sql: `INSERT INTO pickups (code, seller_id, recycler_id, material_id, material_name, estimated_weight_kg, actual_weight_kg, estimated_min, estimated_max, quoted_amount, final_payout, payout_method, pickup_address, pincode, scheduled_date, scheduled_slot, status, notes)
               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
         args: p,
       });
     }
-
-    await db.execute({
+    seedStatements.push({
       sql: `INSERT INTO disputes (pickup_id, pickup_code, raised_by_name, reason, status, resolution_note)
             VALUES (2, 'KC-PK-1087', 'Asha Sharma', 'Digital scale calibration check requested for copper lot.', 'resolved', 'Verified calibrated scale receipt; ₹1,610 UPI payout confirmed.')`,
       args: [],
     });
-
-    await db.execute({
+    seedStatements.push({
       sql: `INSERT INTO audit_logs (actor_email, action, target_type, target_id, details)
             VALUES ('admin@kabadiwalaconnect.in', 'APPROVED_RECYCLER', 'user', '3', 'Verified Pure Circular Materials license & scale certificate')`,
       args: [],
     });
-    await db.execute({
+    seedStatements.push({
       sql: `INSERT INTO audit_logs (actor_email, action, target_type, target_id, details)
             VALUES ('recycler@kabadiwalaconnect.in', 'COMPLETED_HANDOVER', 'pickup', 'KC-PK-1087', 'Weighed 3.5 kg Copper Wire, paid ₹1,610 via UPI')`,
       args: [],
     });
   }
 
-  // Seed open waste listings if empty
-  const wlCount = await db.execute('SELECT COUNT(*) as c FROM waste_listings');
-  if (Number(wlCount.rows[0].c) === 0) {
+  if (Number(counts.wl_c) === 0) {
     const seedListings = [
       ['KC-WL-2041', 2, 'Rohan Verma', 'household', 'Bundled Old Newspapers & Amazon Cartons', 'Cardboard & Paper', 18.0, 'kg', 270, 'sell', 'Bengaluru', '560034', 'Koramangala 4th Block', 'Dry, neatly tied bundles kept in covered parking. Anyone interested can collect or purchase.', 'open'],
       ['KC-WL-2042', 1, 'Asha Sharma', 'collector', 'Stripped Copper Wires & Old Router PCBs', 'Copper Wire', 4.5, 'kg', 1650, 'sell', 'Bengaluru', '560038', 'Indiranagar 12th Main', 'Clean copper coils from home renovation plus 2 dead Wi-Fi routers.', 'open'],
@@ -293,11 +305,15 @@ export async function initDatabase() {
       ['KC-WL-2044', 1, 'Asha Sharma', 'collector', 'Dead Inverter Lead-Acid Battery (150Ah)', 'Batteries', 1.0, 'piece', 650, 'sell', 'Bengaluru', '560038', 'Indiranagar', 'Intact dry battery stored upright. Looking for verified e-waste/battery buyer.', 'open'],
     ];
     for (const w of seedListings) {
-      await db.execute({
+      seedStatements.push({
         sql: `INSERT INTO waste_listings (code, poster_id, poster_name, poster_role, title, material_category, weight_kg, unit, asking_price, listing_type, city, pincode, area, description, status)
               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
         args: w,
       });
     }
+  }
+
+  if (seedStatements.length > 0) {
+    await db.batch(seedStatements);
   }
 }

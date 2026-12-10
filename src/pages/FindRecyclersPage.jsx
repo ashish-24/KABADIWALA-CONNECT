@@ -1,10 +1,11 @@
-import React, { useEffect, useState } from 'react';
+import React, { Suspense, lazy, useEffect, useState } from 'react';
 import { Link } from 'react-router-dom';
 import { LocateFixed, MapPin, Navigation, Search } from 'lucide-react';
 import Navbar from '../components/Navbar';
 import Footer from '../components/Footer';
-import RecyclerMap3D from '../components/RecyclerMap3D';
 import { apiFetch } from '../lib/api';
+
+const RecyclerMap3D = lazy(() => import('../components/RecyclerMap3D'));
 
 const QUICK_CITIES = [
   { label: 'Bengaluru', lat: 12.9716, lng: 77.5946 },
@@ -376,13 +377,21 @@ export default function FindRecyclersPage() {
                 </div>
 
                 <div className="lg:col-span-7 space-y-6">
-                  <RecyclerMap3D
-                    recyclers={nearbyRecyclers}
-                    selectedRecyclerId={selectedId}
-                    onSelectRecycler={(r) => setSelectedId(r.id)}
-                    externalUserCoords={[userLocation.lng, userLocation.lat]}
-                    heightClass="h-[430px]"
-                  />
+                  <Suspense
+                    fallback={
+                      <div className="kc-card h-[430px] flex items-center justify-center text-xs font-semibold text-[#6B7280]">
+                        Loading interactive 3D map…
+                      </div>
+                    }
+                  >
+                    <RecyclerMap3D
+                      recyclers={nearbyRecyclers}
+                      selectedRecyclerId={selectedId}
+                      onSelectRecycler={(r) => setSelectedId(r.id)}
+                      externalUserCoords={[userLocation.lng, userLocation.lat]}
+                      heightClass="h-[430px]"
+                    />
+                  </Suspense>
 
                   <div className="kc-card p-6">
                     <h3 className="text-sm font-bold text-[#111827]">Choose a suitable business</h3>

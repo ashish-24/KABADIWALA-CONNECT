@@ -1,26 +1,35 @@
-import React from 'react';
+import React, { Suspense, lazy } from 'react';
 import { BrowserRouter, Navigate, Route, Routes } from 'react-router-dom';
 import { AuthProvider, useAuth } from './context/AuthContext';
 import { LanguageProvider } from './context/LanguageContext';
 import { VisionProvider } from './context/VisionContext';
 import MobileBottomNav from './components/MobileBottomNav';
 import SwachhAnthemPlayer from './components/SwachhAnthemPlayer';
-import LandingPage from './pages/LandingPage';
-import HowItWorksPage from './pages/HowItWorksPage';
-import MaterialsPage from './pages/MaterialsPage';
-import WasteMarketplacePage from './pages/WasteMarketplacePage';
-import EstimatorPage from './pages/EstimatorPage';
-import FindRecyclersPage from './pages/FindRecyclersPage';
-import RecyclerProfilePage from './pages/RecyclerProfilePage';
-import EcoImpactPage from './pages/EcoImpactPage';
-import SafetyPage from './pages/SafetyPage';
-import SafetyGuidePage from './pages/SafetyGuidePage';
-import AuthPage from './pages/AuthPage';
-import AuthStatesPage from './pages/AuthStatesPage';
-import ProfilePage from './pages/ProfilePage';
-import CollectorPortal from './pages/CollectorPortal';
-import RecyclerPortal from './pages/RecyclerPortal';
-import AdminPortal from './pages/AdminPortal';
+
+const LandingPage = lazy(() => import('./pages/LandingPage'));
+const HowItWorksPage = lazy(() => import('./pages/HowItWorksPage'));
+const MaterialsPage = lazy(() => import('./pages/MaterialsPage'));
+const WasteMarketplacePage = lazy(() => import('./pages/WasteMarketplacePage'));
+const EstimatorPage = lazy(() => import('./pages/EstimatorPage'));
+const FindRecyclersPage = lazy(() => import('./pages/FindRecyclersPage'));
+const RecyclerProfilePage = lazy(() => import('./pages/RecyclerProfilePage'));
+const EcoImpactPage = lazy(() => import('./pages/EcoImpactPage'));
+const SafetyPage = lazy(() => import('./pages/SafetyPage'));
+const SafetyGuidePage = lazy(() => import('./pages/SafetyGuidePage'));
+const AuthPage = lazy(() => import('./pages/AuthPage'));
+const AuthStatesPage = lazy(() => import('./pages/AuthStatesPage'));
+const ProfilePage = lazy(() => import('./pages/ProfilePage'));
+const CollectorPortal = lazy(() => import('./pages/CollectorPortal'));
+const RecyclerPortal = lazy(() => import('./pages/RecyclerPortal'));
+const AdminPortal = lazy(() => import('./pages/AdminPortal'));
+
+function PageLoader() {
+  return (
+    <div className="min-h-screen flex items-center justify-center bg-[#FAFAFC] text-sm font-semibold text-[#6C47FF]">
+      Loading Kabadiwala Connect…
+    </div>
+  );
+}
 
 function ProtectedRoute({ children, allowedRoles }) {
   const { user, loading } = useAuth();
@@ -44,7 +53,8 @@ export default function App() {
       <LanguageProvider>
         <AuthProvider>
           <BrowserRouter>
-        <Routes>
+            <Suspense fallback={<PageLoader />}>
+              <Routes>
           <Route path="/" element={<LandingPage />} />
           <Route path="/how-it-works" element={<HowItWorksPage />} />
           <Route path="/materials" element={<MaterialsPage />} />
@@ -89,9 +99,10 @@ export default function App() {
               </ProtectedRoute>
             }
           />
-          <Route path="*" element={<Navigate to="/" replace />} />
-        </Routes>
-        <MobileBottomNav />
+                <Route path="*" element={<Navigate to="/" replace />} />
+              </Routes>
+            </Suspense>
+            <MobileBottomNav />
         <SwachhAnthemPlayer />
         </BrowserRouter>
         </AuthProvider>

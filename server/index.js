@@ -610,9 +610,12 @@ app.delete('/api/auth/account', authMiddleware, async (req, res) => {
   }
 });
 
-// Live Market Benchmarks (free Yahoo Finance Chart API, always fresh with 15s burst dedupe)
-const MARKET_CACHE_TTL_MS = 15 * 1000;
+// Live Market Benchmarks (free Yahoo Finance Chart API with SWR caching & in-flight dedupe)
+const MARKET_CACHE_TTL_MS = 5 * 60 * 1000;
+const MARKET_STALE_TTL_MS = 15 * 60 * 1000;
+const MARKET_COLD_BUDGET_MS = 1200;
 const marketCacheByKey = new Map();
+const marketInFlightByKey = new Map();
 
 const RANGE_LABELS = {
   '1d': 'Previous Close',
@@ -638,7 +641,7 @@ async function fetchYahooQuote(symbol, range = '1d', compareDate = '') {
   const url = `https://query1.finance.yahoo.com/v8/finance/chart/${encodeURIComponent(symbol)}?interval=1d&range=${encodeURIComponent(fetchRange)}`;
   const res = await fetch(url, {
     headers: { 'User-Agent': 'Mozilla/5.0' },
-    signal: AbortSignal.timeout(7000),
+    signal: AbortSignal.timeout(2500),
   });
   if (!res.ok) throw new Error(`HTTP ${res.status}`);
   const data = await res.json();
@@ -711,34 +714,74 @@ async function fetchYahooQuote(symbol, range = '1d', compareDate = '') {
   };
 }
 
+function refreshMarketBenchmarks(cacheKey, validRange, compareDate, cached) {
+  if (marketInFlightByKey.has(cacheKey)) {
+    return marketInFlightByKey.get(cacheKey);
+  }
+  const symbols = ['INR=X', 'HG=F', 'ALI=F', 'SI=F', 'CL=F'];
+  const task = Promise.allSettled(symbols.map((s) => fetchYahooQuote(s, validRange, compareDate)))
+    .then((results) => {
+      const quotes = {};
+      for (let i = 0; i < symbols.length; i++) {
+        if (results[i].status === 'fulfilled') {
+          quotes[symbols[i]] = results[i].value;
+        }
+      }
+      const entry = {
+        fetchedAt: Date.now(),
+        quotes,
+        usdInr: quotes['INR=X']?.price || cached?.usdInr || 85.0,
+        range: validRange,
+        compareDate: compareDate || null,
+      };
+      if (Object.keys(quotes).length > 0) {
+        marketCacheByKey.set(cacheKey, entry);
+        return entry;
+      }
+      return cached || entry;
+    })
+    .finally(() => {
+      marketInFlightByKey.delete(cacheKey);
+    });
+  marketInFlightByKey.set(cacheKey, task);
+  return task;
+}
+
 async function getLiveMarketBenchmarks({ range = '1d', compareDate = '', forceRefresh = false } = {}) {
   const validRange = RANGE_LABELS[range] ? range : '1d';
   const cacheKey = `${validRange}|${compareDate}`;
   const now = Date.now();
   const cached = marketCacheByKey.get(cacheKey);
-  if (!forceRefresh && cached && now - cached.fetchedAt < MARKET_CACHE_TTL_MS) {
-    return cached;
-  }
 
-  const symbols = ['INR=X', 'HG=F', 'ALI=F', 'SI=F', 'CL=F'];
-  const results = await Promise.allSettled(symbols.map((s) => fetchYahooQuote(s, validRange, compareDate)));
-  const quotes = {};
-  for (let i = 0; i < symbols.length; i++) {
-    if (results[i].status === 'fulfilled') {
-      quotes[symbols[i]] = results[i].value;
+  if (!forceRefresh && cached) {
+    const age = now - cached.fetchedAt;
+    if (age < MARKET_CACHE_TTL_MS) {
+      return cached;
+    }
+    if (age < MARKET_STALE_TTL_MS) {
+      // Stale-while-revalidate: serve immediately and refresh in background
+      refreshMarketBenchmarks(cacheKey, validRange, compareDate, cached).catch(() => {});
+      return cached;
     }
   }
-  const entry = {
-    fetchedAt: now,
-    quotes,
-    usdInr: quotes['INR=X']?.price || cached?.usdInr || 85.0,
+
+  const inFlight = refreshMarketBenchmarks(cacheKey, validRange, compareDate, cached);
+  if (forceRefresh) {
+    return inFlight;
+  }
+
+  // On cold start without cache, avoid stalling the API response if Yahoo Finance is slow
+  const fallbackEntry = cached || {
+    fetchedAt: 0,
+    quotes: {},
+    usdInr: 85.0,
     range: validRange,
     compareDate: compareDate || null,
   };
-  if (Object.keys(quotes).length > 0) {
-    marketCacheByKey.set(cacheKey, entry);
-  }
-  return Object.keys(quotes).length > 0 ? entry : cached || entry;
+  return Promise.race([
+    inFlight,
+    new Promise((resolve) => setTimeout(() => resolve(fallbackEntry), MARKET_COLD_BUDGET_MS)),
+  ]);
 }
 
 // Public Materials & Recyclers
@@ -809,6 +852,9 @@ app.get('/api/materials', async (req, res) => {
     };
   });
 
+  if (!forceRefresh) {
+    res.set('Cache-Control', 'public, max-age=30, s-maxage=120, stale-while-revalidate=300');
+  }
   res.json({
     materials,
     market_meta: {
@@ -882,6 +928,7 @@ app.get('/api/recyclers', async (req, res) => {
   if (material) {
     recyclers = recyclers.filter(r => (r.materials_accepted || '').toLowerCase().includes(material.toLowerCase()));
   }
+  res.set('Cache-Control', 'public, max-age=30, s-maxage=120, stale-while-revalidate=300');
   res.json({ recyclers });
 });
 
@@ -1348,7 +1395,7 @@ app.get('/api/notifications', async (req, res) => {
     }
 
     const [listingsRes, offersRes, chatRes, matRes, market] = await Promise.all([
-      db.execute("SELECT * FROM waste_listings WHERE status = 'open' ORDER BY id DESC LIMIT 5"),
+      db.execute("SELECT id, title, weight_kg, unit, city, area, asking_price, listing_type, created_at FROM waste_listings WHERE status = 'open' ORDER BY id DESC LIMIT 5"),
       db.execute(
         `SELECT o.*, l.title as listing_title, l.weight_kg, l.unit, l.poster_id
          FROM waste_offers o

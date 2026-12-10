@@ -1,4 +1,4 @@
-import React, { useEffect, useState } from 'react';
+import React, { Suspense, lazy, useEffect, useState } from 'react';
 import {
   Award,
   Bell,
@@ -23,8 +23,9 @@ import {
   X,
 } from 'lucide-react';
 import PortalLayout from '../components/PortalLayout';
-import RecyclerMap3D from '../components/RecyclerMap3D';
 import PriceTrendBadge from '../components/PriceTrendBadge';
+
+const RecyclerMap3D = lazy(() => import('../components/RecyclerMap3D'));
 import HandoverReceipt from '../components/HandoverReceipt';
 import { WasteMarketplaceContent } from './WasteMarketplacePage';
 import { useAuth } from '../context/AuthContext';
@@ -703,13 +704,21 @@ export default function CollectorPortal() {
                 </div>
               </div>
               <div className="lg:col-span-7">
-                <RecyclerMap3D
-                  recyclers={nearbyRecyclers}
-                  selectedRecyclerId={recyclerId}
-                  onSelectRecycler={(r) => setRecyclerId(String(r.id))}
-                  externalUserCoords={[recUserLoc.lng, recUserLoc.lat]}
-                  heightClass="h-[480px]"
-                />
+                <Suspense
+                  fallback={
+                    <div className="kc-card h-[480px] flex items-center justify-center text-xs font-semibold text-[#6B7280]">
+                      Loading interactive 3D map…
+                    </div>
+                  }
+                >
+                  <RecyclerMap3D
+                    recyclers={nearbyRecyclers}
+                    selectedRecyclerId={recyclerId}
+                    onSelectRecycler={(r) => setRecyclerId(String(r.id))}
+                    externalUserCoords={[recUserLoc.lng, recUserLoc.lat]}
+                    heightClass="h-[480px]"
+                  />
+                </Suspense>
               </div>
             </div>
           </div>

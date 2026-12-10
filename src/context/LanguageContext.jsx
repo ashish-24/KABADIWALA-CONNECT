@@ -1,4 +1,4 @@
-import React, { createContext, useContext, useEffect, useState } from 'react';
+import React, { createContext, useContext, useEffect, useRef, useState } from 'react';
 
 export const LANGUAGES = [
   { code: 'en', short: 'EN', label: 'English', native: 'English' },
@@ -128,6 +128,7 @@ export function LanguageProvider({ children }) {
     const saved = localStorage.getItem('kc_lang') || 'en';
     return LANGUAGES.some((l) => l.code === saved) ? saved : 'en';
   });
+  const hasTranslatedRef = useRef(false);
 
   useEffect(() => {
     localStorage.setItem('kc_lang', lang);
@@ -136,6 +137,10 @@ export function LanguageProvider({ children }) {
 
   // Full-site DOM + Form Placeholder + Option translator
   useEffect(() => {
+    if (lang === 'en' && !hasTranslatedRef.current) {
+      return undefined;
+    }
+
     let cancelled = false;
     const cache = loadCache(lang);
     const googleTarget = lang === 'raj' ? 'hi' : lang;
@@ -200,7 +205,12 @@ export function LanguageProvider({ children }) {
         }
       });
 
-      if (lang === 'en' || missingSet.size === 0) return;
+      if (lang === 'en') {
+        hasTranslatedRef.current = false;
+        return;
+      }
+      hasTranslatedRef.current = true;
+      if (missingSet.size === 0) return;
 
       // 3. Batch-translate missing strings via free Google Translate endpoint
       const missingList = Array.from(missingSet);
@@ -248,10 +258,16 @@ export function LanguageProvider({ children }) {
     // Initial pass
     const initTimer = setTimeout(collectAndApply, 40);
 
+    if (lang === 'en') {
+      return () => {
+        cancelled = true;
+        clearTimeout(initTimer);
+      };
+    }
+
     // Observe route/tab/modal/form changes to translate newly rendered elements in 1 click
     let debounceTimer = null;
     const observer = new MutationObserver(() => {
-      if (lang === 'en') return;
       clearTimeout(debounceTimer);
       debounceTimer = setTimeout(collectAndApply, 120);
     });
