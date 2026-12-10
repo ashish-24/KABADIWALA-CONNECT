@@ -1,9 +1,10 @@
 import React, { useEffect, useRef, useState } from 'react';
 import { useNavigate } from 'react-router-dom';
 import { Bell, CheckCheck, MessageSquare, Package, TrendingDown, TrendingUp, Truck, Volume2, VolumeX, X } from 'lucide-react';
+import { useAuth } from '../context/AuthContext';
 import { apiFetch } from '../lib/api';
 
-const READ_STORAGE_KEY = 'kc_notif_read_ids';
+const READ_STORAGE_PREFIX = 'kc_notif_read_ids_';
 const SOUND_STORAGE_KEY = 'kc_notif_sound';
 
 function playNotificationChime() {
@@ -46,9 +47,14 @@ function formatRelativeTime(raw) {
   return parsed.toLocaleDateString('en-IN', { day: 'numeric', month: 'short' });
 }
 
-function loadReadIds() {
+function getReadStorageKey(user) {
+  const suffix = user?.email ? user.email.trim().toLowerCase() : 'guest';
+  return `${READ_STORAGE_PREFIX}${suffix}`;
+}
+
+function loadReadIds(storageKey) {
   try {
-    const raw = localStorage.getItem(READ_STORAGE_KEY);
+    const raw = localStorage.getItem(storageKey);
     return raw ? new Set(JSON.parse(raw)) : new Set();
   } catch {
     return new Set();
@@ -57,10 +63,15 @@ function loadReadIds() {
 
 export default function NotificationBell() {
   const navigate = useNavigate();
+  const { user } = useAuth();
+  const storageKey = getReadStorageKey(user);
+  const storageKeyRef = useRef(storageKey);
+  storageKeyRef.current = storageKey;
+
   const [open, setOpen] = useState(false);
   const [tab, setTab] = useState('all'); // 'all' | 'chat' | 'product' | 'price'
   const [notifications, setNotifications] = useState([]);
-  const [readIds, setReadIds] = useState(() => loadReadIds());
+  const [readIds, setReadIds] = useState(() => loadReadIds(storageKey));
   const [soundEnabled, setSoundEnabled] = useState(() => {
     try {
       return localStorage.getItem(SOUND_STORAGE_KEY) !== 'off';
@@ -77,7 +88,7 @@ export default function NotificationBell() {
     apiFetch('/notifications')
       .then((d) => {
         const list = d.notifications || [];
-        const currentRead = loadReadIds();
+        const currentRead = loadReadIds(storageKeyRef.current);
         const unreadIds = list.filter((n) => !currentRead.has(n.id)).map((n) => n.id);
 
         if (seenIdsRef.current === null) {
@@ -95,12 +106,19 @@ export default function NotificationBell() {
   };
 
   useEffect(() => {
+    seenIdsRef.current = null;
+    setReadIds(loadReadIds(storageKey));
     fetchNotifications();
     const timer = setInterval(() => {
       if (!document.hidden) fetchNotifications();
-    }, 60000);
-    return () => clearInterval(timer);
-  }, []);
+    }, 30000);
+    const onRefresh = () => fetchNotifications();
+    window.addEventListener('kc:notifications-refresh', onRefresh);
+    return () => {
+      clearInterval(timer);
+      window.removeEventListener('kc:notifications-refresh', onRefresh);
+    };
+  }, [storageKey]);
 
   useEffect(() => {
     const onDocClick = (e) => {
@@ -115,7 +133,7 @@ export default function NotificationBell() {
   const persistRead = (nextSet) => {
     setReadIds(nextSet);
     try {
-      localStorage.setItem(READ_STORAGE_KEY, JSON.stringify(Array.from(nextSet).slice(-100)));
+      localStorage.setItem(storageKeyRef.current, JSON.stringify(Array.from(nextSet).slice(-100)));
     } catch {
       // ignore storage errors
     }
@@ -189,7 +207,7 @@ export default function NotificationBell() {
       <button
         type="button"
         onClick={() => {
-          setReadIds(loadReadIds());
+          setReadIds(loadReadIds(storageKeyRef.current));
           setOpen((o) => !o);
         }}
         aria-label="Notifications"

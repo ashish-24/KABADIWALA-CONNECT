@@ -116,6 +116,7 @@ export async function initDatabase() {
       status TEXT NOT NULL DEFAULT 'open',
       claimed_by_id INTEGER,
       claimed_by_name TEXT DEFAULT '',
+      poster_email TEXT DEFAULT '',
       created_at TEXT NOT NULL DEFAULT (datetime('now'))
     )`,
     `CREATE TABLE IF NOT EXISTS waste_offers (
@@ -124,6 +125,7 @@ export async function initDatabase() {
       buyer_id INTEGER NOT NULL,
       buyer_name TEXT NOT NULL,
       buyer_role TEXT NOT NULL DEFAULT 'collector',
+      buyer_email TEXT DEFAULT '',
       offer_price REAL NOT NULL DEFAULT 0,
       pickup_time TEXT DEFAULT 'Tomorrow, 10:00 AM - 12:00 PM',
       message TEXT DEFAULT '',
@@ -136,6 +138,7 @@ export async function initDatabase() {
       sender_id INTEGER NOT NULL,
       sender_name TEXT NOT NULL,
       sender_role TEXT NOT NULL DEFAULT 'collector',
+      sender_email TEXT DEFAULT '',
       message TEXT NOT NULL,
       created_at TEXT DEFAULT (datetime('now'))
     )`,
@@ -155,8 +158,13 @@ export async function initDatabase() {
   ]);
 
   // Safe schema migrations for existing SQLite/Turso databases (only run missing columns)
-  const tableInfo = await db.execute('PRAGMA table_info(users)');
-  const existingCols = new Set(tableInfo.rows.map((r) => r.name));
+  const [usersInfo, listingsInfo, offersInfo, msgsInfo] = await db.batch([
+    'PRAGMA table_info(users)',
+    'PRAGMA table_info(waste_listings)',
+    'PRAGMA table_info(waste_offers)',
+    'PRAGMA table_info(listing_messages)',
+  ]);
+  const existingCols = new Set(usersInfo.rows.map((r) => r.name));
   const userMigrations = [
     ['state', "ALTER TABLE users ADD COLUMN state TEXT DEFAULT 'Karnataka'"],
     ['address', "ALTER TABLE users ADD COLUMN address TEXT DEFAULT ''"],
@@ -168,6 +176,20 @@ export async function initDatabase() {
   ];
   for (const [col, sql] of userMigrations) {
     if (!existingCols.has(col)) {
+      try {
+        await db.execute(sql);
+      } catch {
+        // Column already exists
+      }
+    }
+  }
+  const extraMigrations = [
+    [listingsInfo, 'poster_email', "ALTER TABLE waste_listings ADD COLUMN poster_email TEXT DEFAULT ''"],
+    [offersInfo, 'buyer_email', "ALTER TABLE waste_offers ADD COLUMN buyer_email TEXT DEFAULT ''"],
+    [msgsInfo, 'sender_email', "ALTER TABLE listing_messages ADD COLUMN sender_email TEXT DEFAULT ''"],
+  ];
+  for (const [info, col, sql] of extraMigrations) {
+    if (!info.rows.some((r) => r.name === col)) {
       try {
         await db.execute(sql);
       } catch {

@@ -1464,11 +1464,12 @@ app.post('/api/listings', authMiddleware, async (req, res) => {
     const priceVal = listing_type === 'free' ? 0 : Math.max(0, Number(asking_price) || 0);
 
     const result = await db.execute({
-      sql: `INSERT INTO waste_listings (code, poster_id, poster_name, poster_role, title, material_category, weight_kg, unit, asking_price, listing_type, city, pincode, area, description, photo_data, status)
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'open')`,
+      sql: `INSERT INTO waste_listings (code, poster_id, poster_email, poster_name, poster_role, title, material_category, weight_kg, unit, asking_price, listing_type, city, pincode, area, description, photo_data, status)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'open')`,
       args: [
         code,
         req.user.id,
+        normalizeEmail(req.user.email),
         req.user.name,
         req.user.role,
         title,
@@ -1505,9 +1506,9 @@ app.post('/api/listings/:id/interest', authMiddleware, async (req, res) => {
     if (found.rows.length === 0) return res.status(404).json({ error: 'Listing not found' });
 
     const result = await db.execute({
-      sql: `INSERT INTO waste_offers (listing_id, buyer_id, buyer_name, buyer_role, offer_price, pickup_time, message, status)
-            VALUES (?, ?, ?, ?, ?, ?, ?, 'pending')`,
-      args: [listingId, req.user.id, req.user.name, req.user.role, Number(offer_price), pickup_time, message],
+      sql: `INSERT INTO waste_offers (listing_id, buyer_id, buyer_email, buyer_name, buyer_role, offer_price, pickup_time, message, status)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'pending')`,
+      args: [listingId, req.user.id, normalizeEmail(req.user.email), req.user.name, req.user.role, Number(offer_price), pickup_time, message],
     });
 
     await db.execute({
@@ -1575,10 +1576,18 @@ app.post('/api/listings/:id/messages', authMiddleware, async (req, res) => {
     const text = String(req.body?.message || '').trim();
     if (!text) return res.status(400).json({ error: 'Message cannot be empty' });
 
+    const listingFound = await db.execute({ sql: 'SELECT id FROM waste_listings WHERE id = ?', args: [listingId] });
+    if (listingFound.rows.length === 0) {
+      return res.status(404).json({ error: 'Listing not found' });
+    }
+
+    const senderRow = await db.execute({ sql: 'SELECT name, business_name FROM users WHERE id = ?', args: [req.user.id] });
+    const senderName = senderRow.rows[0]?.business_name || senderRow.rows[0]?.name || req.user.name;
+
     const result = await db.execute({
-      sql: `INSERT INTO listing_messages (listing_id, sender_id, sender_name, sender_role, message)
-            VALUES (?, ?, ?, ?, ?)`,
-      args: [listingId, req.user.id, req.user.business_name || req.user.name, req.user.role, text],
+      sql: `INSERT INTO listing_messages (listing_id, sender_id, sender_email, sender_name, sender_role, message)
+            VALUES (?, ?, ?, ?, ?, ?)`,
+      args: [listingId, req.user.id, normalizeEmail(req.user.email), senderName, req.user.role, text],
     });
     const created = await db.execute({
       sql: 'SELECT * FROM listing_messages WHERE id = ?',
@@ -1687,36 +1696,79 @@ app.post('/api/classify-scrap', async (req, res) => {
   }
 });
 
-// Notifications Feed: Chat/Offers, New Products with Weight, & Live Price Hikes/Drops
+// Notifications Feed: Chat/Offers (recipient-only), New Products (other users), & Live Price Hikes/Drops
 app.get('/api/notifications', async (req, res) => {
   try {
     let currentUser = null;
     const authHeader = req.headers.authorization || '';
     if (authHeader.startsWith('Bearer ')) {
       try {
-        currentUser = jwt.verify(authHeader.slice(7), JWT_SECRET);
+        const decoded = jwt.verify(authHeader.slice(7), JWT_SECRET);
+        if (decoded?.tokenType === 'session' && !decoded?.purpose) {
+          currentUser = { ...decoded, email: normalizeEmail(decoded.email) };
+          if (isEphemeralVercelDb()) {
+            const syncToken = req.headers['x-kc-account-sync'];
+            if (syncToken) {
+              await hydrateUserFromSnapshot(syncToken, currentUser.email);
+            }
+            if (currentUser.email) {
+              const localRow = await db.execute({ sql: 'SELECT id FROM users WHERE email = ?', args: [currentUser.email] });
+              if (localRow.rows.length > 0) {
+                currentUser.id = localRow.rows[0].id;
+              }
+            }
+          }
+        }
       } catch {
         currentUser = null;
       }
     }
 
-    const [listingsRes, offersRes, chatRes, matRes, market] = await Promise.all([
-      db.execute("SELECT id, title, weight_kg, unit, city, area, asking_price, listing_type, created_at FROM waste_listings WHERE status = 'open' ORDER BY id DESC LIMIT 5"),
+    const isCurrentUser = (targetId, targetEmail) => {
+      if (!currentUser) return false;
+      const cleanTargetEmail = normalizeEmail(targetEmail);
+      if (cleanTargetEmail && currentUser.email) {
+        return cleanTargetEmail === currentUser.email;
+      }
+      return targetId != null && Number(targetId) === Number(currentUser.id);
+    };
+
+    const queries = [
       db.execute(
-        `SELECT o.*, l.title as listing_title, l.weight_kg, l.unit, l.poster_id
-         FROM waste_offers o
-         LEFT JOIN waste_listings l ON o.listing_id = l.id
-         ORDER BY o.id DESC LIMIT 5`
-      ),
-      db.execute(
-        `SELECT m.*, l.title as listing_title
-         FROM listing_messages m
-         LEFT JOIN waste_listings l ON m.listing_id = l.id
-         ORDER BY m.id DESC LIMIT 5`
+        "SELECT id, poster_id, poster_email, title, weight_kg, unit, city, area, asking_price, listing_type, created_at FROM waste_listings WHERE status = 'open' ORDER BY id DESC LIMIT 10"
       ),
       db.execute('SELECT * FROM materials WHERE is_active = 1 ORDER BY id ASC'),
       getLiveMarketBenchmarks({ range: '1d' }).catch(() => ({ quotes: {} })),
-    ]);
+    ];
+
+    if (currentUser) {
+      queries.push(
+        db.execute(
+          `SELECT o.*, l.title as listing_title, l.weight_kg, l.unit, l.poster_id, l.poster_email
+           FROM waste_offers o
+           LEFT JOIN waste_listings l ON o.listing_id = l.id
+           ORDER BY o.id DESC LIMIT 15`
+        ),
+        db.execute(
+          `SELECT m.*, l.title as listing_title, l.poster_id, l.poster_email, l.claimed_by_id
+           FROM listing_messages m
+           LEFT JOIN waste_listings l ON m.listing_id = l.id
+           ORDER BY m.id DESC LIMIT 20`
+        ),
+        db.execute({
+          sql: `SELECT DISTINCT listing_id FROM listing_messages WHERE sender_id = ? OR (sender_email != '' AND sender_email = ?)
+                UNION
+                SELECT DISTINCT listing_id FROM waste_offers WHERE buyer_id = ? OR (buyer_email != '' AND buyer_email = ?)`,
+          args: [currentUser.id, currentUser.email, currentUser.id, currentUser.email],
+        }),
+        db.execute({
+          sql: `SELECT * FROM pickups WHERE seller_id = ? OR recycler_id = ? ORDER BY id DESC LIMIT 5`,
+          args: [currentUser.id, currentUser.id],
+        })
+      );
+    }
+
+    const [listingsRes, matRes, market, offersRes, chatRes, participatedRes, pickupsRes] = await Promise.all(queries);
 
     const notifications = [];
 
@@ -1744,8 +1796,10 @@ app.get('/api/notifications', async (req, res) => {
       });
     }
 
-    // 2. New Products with Weight
+    // 2. New Products with Weight (never notify the poster about their own listing)
+    let addedProducts = 0;
     for (const l of listingsRes.rows) {
+      if (isCurrentUser(l.poster_id, l.poster_email)) continue;
       const priceLabel = l.listing_type === 'free' ? 'Free pickup' : `₹${l.asking_price}`;
       notifications.push({
         id: `product-${l.id}`,
@@ -1754,41 +1808,58 @@ app.get('/api/notifications', async (req, res) => {
         body: `${l.title} (${priceLabel}) in ${l.area || l.city}`,
         badge: `${l.weight_kg} ${l.unit}`,
         time: l.created_at || 'Recent',
-        link: '/marketplace',
+        link: `/marketplace?listing=${l.id}`,
       });
+      addedProducts++;
+      if (addedProducts >= 5) break;
     }
 
-    // 3. Chat & Offer Messages
-    for (const m of chatRes.rows) {
-      notifications.push({
-        id: `msg-${m.id}`,
-        type: 'chat',
-        title: `Chat from ${m.sender_name}`,
-        body: `"${m.message}" · ${m.listing_title || 'Waste Listing'}`,
-        badge: 'Chat',
-        time: m.created_at || 'Recent',
-        link: '/marketplace',
-      });
-    }
-    for (const o of offersRes.rows) {
-      notifications.push({
-        id: `chat-${o.id}`,
-        type: 'chat',
-        title: `Chat from ${o.buyer_name}`,
-        body: `${o.message ? `"${o.message}"` : `Offered ₹${o.offer_price}`} · ${o.listing_title || 'Waste Listing'}`,
-        badge: `₹${o.offer_price}`,
-        time: o.created_at || 'Recent',
-        link: '/marketplace',
-      });
-    }
-
-    // 4. Personal Pickup Updates (if logged in)
+    // 3. Chat & Offer Messages (only for logged-in recipients; never notify the sender)
     if (currentUser) {
-      const pickupsRes = await db.execute({
-        sql: `SELECT * FROM pickups WHERE seller_id = ? OR recycler_id = ? ORDER BY id DESC LIMIT 3`,
-        args: [currentUser.id, currentUser.id],
-      });
-      for (const p of pickupsRes.rows) {
+      const participatedIds = new Set((participatedRes?.rows || []).map((r) => Number(r.listing_id)));
+
+      let addedChats = 0;
+      for (const m of chatRes?.rows || []) {
+        if (isCurrentUser(m.sender_id, m.sender_email)) continue;
+        const isListingOwner = isCurrentUser(m.poster_id, m.poster_email);
+        const isClaimer = m.claimed_by_id != null && Number(m.claimed_by_id) === Number(currentUser.id);
+        const isParticipant = participatedIds.has(Number(m.listing_id));
+        if (!isListingOwner && !isClaimer && !isParticipant) continue;
+
+        notifications.push({
+          id: `msg-${m.id}`,
+          type: 'chat',
+          title: `Message from ${m.sender_name}`,
+          body: `"${m.message}" · ${m.listing_title || 'Waste Listing'}`,
+          badge: 'Chat',
+          time: m.created_at || 'Recent',
+          link: `/marketplace?listing=${m.listing_id}`,
+        });
+        addedChats++;
+        if (addedChats >= 5) break;
+      }
+
+      let addedOffers = 0;
+      for (const o of offersRes?.rows || []) {
+        if (isCurrentUser(o.buyer_id, o.buyer_email)) continue;
+        if (!isCurrentUser(o.poster_id, o.poster_email)) continue;
+
+        notifications.push({
+          id: `offer-${o.id}`,
+          type: 'chat',
+          title: `Offer from ${o.buyer_name}`,
+          body: `${o.message ? `"${o.message}"` : `Offered ₹${o.offer_price}`} · ${o.listing_title || 'Waste Listing'}`,
+          badge: Number(o.offer_price) > 0 ? `₹${o.offer_price}` : 'Free',
+          time: o.created_at || 'Recent',
+          link: `/marketplace?listing=${o.listing_id}`,
+        });
+        addedOffers++;
+        if (addedOffers >= 5) break;
+      }
+
+      // 4. Personal Pickup Updates (don't notify seller of their own new 'requested' submission)
+      for (const p of pickupsRes?.rows || []) {
+        if (p.status === 'requested' && Number(p.seller_id) === Number(currentUser.id)) continue;
         const statusLabel = p.status ? p.status.charAt(0).toUpperCase() + p.status.slice(1) : 'Updated';
         notifications.push({
           id: `pickup-${p.id}-${p.status}`,

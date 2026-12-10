@@ -1,5 +1,5 @@
 import React, { useEffect, useRef, useState } from 'react';
-import { Link } from 'react-router-dom';
+import { Link, useSearchParams } from 'react-router-dom';
 import {
   Camera,
   CheckCircle2,
@@ -67,15 +67,28 @@ export function WasteMarketplaceContent() {
   const [sendingOffer, setSendingOffer] = useState(false);
 
   // Product Detail & Real-Time Chat Modal
+  const [searchParams, setSearchParams] = useSearchParams();
   const [detailItem, setDetailItem] = useState(null);
   const [chatMessages, setChatMessages] = useState([]);
   const [chatInput, setChatInput] = useState('');
   const [sendingChat, setSendingChat] = useState(false);
+  const [modalError, setModalError] = useState('');
   const chatEndRef = useRef(null);
+  const chatVersionRef = useRef(0);
 
   const loadListings = () => {
     apiFetch('/listings')
-      .then((d) => setListings(d.listings || []))
+      .then((d) => {
+        const list = d.listings || [];
+        setListings(list);
+        const requestedId = searchParams.get('listing');
+        if (requestedId) {
+          const matched = list.find((item) => String(item.id) === String(requestedId));
+          if (matched) {
+            setDetailItem(matched);
+          }
+        }
+      })
       .catch(() => {});
   };
 
@@ -84,20 +97,35 @@ export function WasteMarketplaceContent() {
   }, []);
 
   useEffect(() => {
+    const requestedId = searchParams.get('listing');
+    if (!requestedId || listings.length === 0) return;
+    const matched = listings.find((item) => String(item.id) === String(requestedId));
+    if (matched) {
+      setModalError('');
+      setDetailItem(matched);
+    }
+  }, [searchParams, listings]);
+
+  useEffect(() => {
     if (!detailItem) {
       setChatMessages([]);
+      setModalError('');
       return;
     }
     let active = true;
     const fetchChat = () => {
+      const reqVersion = chatVersionRef.current;
       apiFetch(`/listings/${detailItem.id}/messages`)
         .then((d) => {
-          if (active) setChatMessages(d.messages || []);
+          if (!active || reqVersion !== chatVersionRef.current) return;
+          setChatMessages(d.messages || []);
         })
         .catch(() => {});
     };
     fetchChat();
-    const timer = setInterval(fetchChat, 2500);
+    const timer = setInterval(() => {
+      if (!document.hidden) fetchChat();
+    }, 2500);
     return () => {
       active = false;
       clearInterval(timer);
@@ -112,16 +140,21 @@ export function WasteMarketplaceContent() {
     e.preventDefault();
     const text = chatInput.trim();
     if (!text || !detailItem) return;
+    setModalError('');
     setSendingChat(true);
+    chatVersionRef.current += 1;
     try {
       const data = await apiFetch(`/listings/${detailItem.id}/messages`, {
         method: 'POST',
         body: JSON.stringify({ message: text }),
       });
-      setChatMessages((prev) => [...prev, data.message]);
+      setChatMessages((prev) =>
+        prev.some((m) => String(m.id) === String(data.message?.id)) ? prev : [...prev, data.message]
+      );
       setChatInput('');
+      window.dispatchEvent(new Event('kc:notifications-refresh'));
     } catch (err) {
-      notify(err.message);
+      setModalError(err.message || 'Could not send message. Please try again.');
     } finally {
       setSendingChat(false);
     }
@@ -135,9 +168,26 @@ export function WasteMarketplaceContent() {
   const handlePhotoUpload = (e) => {
     const file = e.target.files?.[0];
     if (!file) return;
-    const reader = new FileReader();
-    reader.onload = () => setPhotoData(String(reader.result || ''));
-    reader.readAsDataURL(file);
+    const img = new Image();
+    const objectUrl = URL.createObjectURL(file);
+    img.onload = () => {
+      const maxDim = 900;
+      const scale = Math.min(1, maxDim / Math.max(img.width, img.height));
+      const canvas = document.createElement('canvas');
+      canvas.width = Math.max(1, Math.round(img.width * scale));
+      canvas.height = Math.max(1, Math.round(img.height * scale));
+      const ctx = canvas.getContext('2d');
+      ctx.drawImage(img, 0, 0, canvas.width, canvas.height);
+      setPhotoData(canvas.toDataURL('image/jpeg', 0.78));
+      URL.revokeObjectURL(objectUrl);
+    };
+    img.onerror = () => {
+      URL.revokeObjectURL(objectUrl);
+      const reader = new FileReader();
+      reader.onload = () => setPhotoData(String(reader.result || ''));
+      reader.readAsDataURL(file);
+    };
+    img.src = objectUrl;
   };
 
   const detectModalLocation = () => {
@@ -212,8 +262,17 @@ export function WasteMarketplaceContent() {
     }
   };
 
+  const isSameUser = (targetId, targetEmail) => {
+    if (!user) return false;
+    if (targetEmail && user.email && targetEmail.toLowerCase() === user.email.toLowerCase()) {
+      return true;
+    }
+    return targetId != null && Number(targetId) === Number(user.id);
+  };
+
   const handlePostSubmit = async (e) => {
     e.preventDefault();
+    setModalError('');
     setPosting(true);
     try {
       await apiFetch('/listings', {
@@ -237,9 +296,10 @@ export function WasteMarketplaceContent() {
       setDescription('');
       setPhotoData('');
       loadListings();
-      notify('Your waste listing is live in Turso! Interested collectors & recyclers can now respond.');
+      window.dispatchEvent(new Event('kc:notifications-refresh'));
+      notify('Your waste listing is live! Interested collectors & recyclers can now respond.');
     } catch (err) {
-      notify(err.message);
+      setModalError(err.message || 'Could not publish listing.');
     } finally {
       setPosting(false);
     }
@@ -248,6 +308,7 @@ export function WasteMarketplaceContent() {
   const handleOfferSubmit = async (e) => {
     e.preventDefault();
     if (!interestTarget) return;
+    setModalError('');
     setSendingOffer(true);
     try {
       await apiFetch(`/listings/${interestTarget.id}/interest`, {
@@ -261,9 +322,10 @@ export function WasteMarketplaceContent() {
       setInterestTarget(null);
       setOfferMsg('');
       loadListings();
+      window.dispatchEvent(new Event('kc:notifications-refresh'));
       notify('Interest & offer sent! The waste owner can now accept and assign pickup.');
     } catch (err) {
-      notify(err.message);
+      setModalError(err.message || 'Could not send offer.');
     } finally {
       setSendingOffer(false);
     }
@@ -285,7 +347,7 @@ export function WasteMarketplaceContent() {
   };
 
   const filtered = listings.filter((l) => {
-    const isSeller = user && Number(l.poster_id) === Number(user.id);
+    const isSeller = isSameUser(l.poster_id, l.poster_email);
     const isBuyer = user && Number(l.claimed_by_id) === Number(user.id);
     if (viewMode === 'mine' && user && !isSeller && !isBuyer) return false;
     // Remove completed listings from the main feed for everyone; hide claimed listings from other users
@@ -323,7 +385,10 @@ export function WasteMarketplaceContent() {
 
         {user ? (
           <button
-            onClick={() => setShowPostModal(true)}
+            onClick={() => {
+              setModalError('');
+              setShowPostModal(true);
+            }}
             className="kc-btn-primary !text-xs shrink-0"
           >
             <Plus className="w-4 h-4" />
@@ -405,7 +470,7 @@ export function WasteMarketplaceContent() {
       {/* Listings Grid */}
       <div className="grid grid-cols-1 md:grid-cols-2 gap-5">
         {filtered.map((item) => {
-          const isOwner = user && Number(item.poster_id) === Number(user.id);
+          const isOwner = isSameUser(item.poster_id, item.poster_email);
           const isFree = item.listing_type === 'free' || Number(item.asking_price) === 0;
           return (
             <div key={item.id} className="kc-card p-6 flex flex-col justify-between space-y-4 hover:border-[#6C47FF]/40 transition-colors">
@@ -575,6 +640,12 @@ export function WasteMarketplaceContent() {
               </button>
             </div>
 
+            {modalError && (
+              <div className="rounded-xl bg-[#FEF2F2] border border-[#FECACA] px-3.5 py-2.5 text-xs font-medium text-[#991B1B]">
+                {modalError}
+              </div>
+            )}
+
             <form onSubmit={handlePostSubmit} className="space-y-3.5">
               <div>
                 <label className="block text-xs font-semibold text-[#374151] mb-1">Listing Title</label>
@@ -719,6 +790,12 @@ export function WasteMarketplaceContent() {
               </button>
             </div>
 
+            {modalError && (
+              <div className="rounded-xl bg-[#FEF2F2] border border-[#FECACA] px-3.5 py-2.5 text-xs font-medium text-[#991B1B]">
+                {modalError}
+              </div>
+            )}
+
             <div className="rounded-xl bg-[#F5F3FF] p-3.5 text-xs">
               <div className="font-bold text-[#111827]">{interestTarget.title}</div>
               <div className="text-[#6B7280] mt-0.5">
@@ -783,7 +860,15 @@ export function WasteMarketplaceContent() {
               </div>
               <button
                 type="button"
-                onClick={() => setDetailItem(null)}
+                onClick={() => {
+                  setDetailItem(null);
+                  setModalError('');
+                  if (searchParams.has('listing')) {
+                    const next = new URLSearchParams(searchParams);
+                    next.delete('listing');
+                    setSearchParams(next, { replace: true });
+                  }
+                }}
                 className="p-1.5 rounded-lg text-[#6B7280] hover:text-[#111827] hover:bg-[#F3F4F6]"
               >
                 <X className="w-5 h-5" />
@@ -844,7 +929,7 @@ export function WasteMarketplaceContent() {
                   </div>
                 )}
 
-                {detailItem.status === 'open' && !(user && Number(detailItem.poster_id) === Number(user.id)) && (
+                {detailItem.status === 'open' && !isSameUser(detailItem.poster_id, detailItem.poster_email) && (
                   user ? (
                     <button
                       type="button"
@@ -887,7 +972,7 @@ export function WasteMarketplaceContent() {
                     </div>
                   )}
                   {chatMessages.map((msg) => {
-                    const isMine = user && Number(msg.sender_id) === Number(user.id);
+                    const isMine = isSameUser(msg.sender_id, msg.sender_email);
                     return (
                       <div key={msg.id} className={`flex flex-col ${isMine ? 'items-end' : 'items-start'}`}>
                         <div className="text-[10px] text-[#6B7280] mb-0.5 px-1">
@@ -908,7 +993,12 @@ export function WasteMarketplaceContent() {
                   <div ref={chatEndRef} />
                 </div>
 
-                <div className="p-3 bg-white border-t border-[#ECEAF5]">
+                <div className="p-3 bg-white border-t border-[#ECEAF5] space-y-2">
+                  {modalError && (
+                    <div className="rounded-lg bg-[#FEF2F2] border border-[#FECACA] px-3 py-2 text-[11px] font-medium text-[#991B1B]">
+                      {modalError}
+                    </div>
+                  )}
                   {user ? (
                     <form onSubmit={handleSendChat} className="flex items-center gap-2">
                       <input
