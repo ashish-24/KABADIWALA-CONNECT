@@ -112,13 +112,41 @@ export function WasteMarketplaceContent() {
       setModalError('');
       return;
     }
+    const cacheKey = `kc_chat_msgs_${detailItem.id}`;
+    try {
+      const cached = sessionStorage.getItem(cacheKey);
+      if (cached) setChatMessages(JSON.parse(cached));
+    } catch {
+      // ignore storage errors
+    }
+
+    const mergeMessages = (prev, incoming, isEphemeral) => {
+      if (!isEphemeral) return incoming;
+      const seen = new Set();
+      const merged = [];
+      for (const m of [...prev, ...incoming]) {
+        if (!m) continue;
+        const k = `${String(m.sender_email || m.sender_name || m.sender_id).toLowerCase()}::${m.message}::${m.created_at || m.id}`;
+        if (!seen.has(k)) {
+          seen.add(k);
+          merged.push(m);
+        }
+      }
+      try {
+        sessionStorage.setItem(cacheKey, JSON.stringify(merged));
+      } catch {
+        // ignore storage errors
+      }
+      return merged;
+    };
+
     let active = true;
     const fetchChat = () => {
       const reqVersion = chatVersionRef.current;
       apiFetch(`/listings/${detailItem.id}/messages`)
         .then((d) => {
           if (!active || reqVersion !== chatVersionRef.current) return;
-          setChatMessages(d.messages || []);
+          setChatMessages((prev) => mergeMessages(prev, d.messages || [], Boolean(d.ephemeral)));
         })
         .catch(() => {});
     };
@@ -148,9 +176,17 @@ export function WasteMarketplaceContent() {
         method: 'POST',
         body: JSON.stringify({ message: text }),
       });
-      setChatMessages((prev) =>
-        prev.some((m) => String(m.id) === String(data.message?.id)) ? prev : [...prev, data.message]
-      );
+      setChatMessages((prev) => {
+        const next = prev.some((m) => String(m.id) === String(data.message?.id) && m.message === data.message?.message)
+          ? prev
+          : [...prev, data.message];
+        try {
+          sessionStorage.setItem(`kc_chat_msgs_${detailItem.id}`, JSON.stringify(next));
+        } catch {
+          // ignore
+        }
+        return next;
+      });
       setChatInput('');
       window.dispatchEvent(new Event('kc:notifications-refresh'));
     } catch (err) {
@@ -262,10 +298,20 @@ export function WasteMarketplaceContent() {
     }
   };
 
-  const isSameUser = (targetId, targetEmail) => {
+  const isSameUser = (targetId, targetEmail, targetName = '') => {
     if (!user) return false;
-    if (targetEmail && user.email && targetEmail.toLowerCase() === user.email.toLowerCase()) {
-      return true;
+    const cleanTargetEmail = String(targetEmail || '').trim().toLowerCase();
+    const cleanUserEmail = String(user.email || '').trim().toLowerCase();
+    if (cleanTargetEmail && cleanUserEmail) {
+      return cleanTargetEmail === cleanUserEmail;
+    }
+    if (targetName) {
+      const myNames = [user.business_name, user.name]
+        .filter(Boolean)
+        .map((n) => String(n).trim().toLowerCase());
+      if (!myNames.includes(String(targetName).trim().toLowerCase())) {
+        return false;
+      }
     }
     return targetId != null && Number(targetId) === Number(user.id);
   };
@@ -347,7 +393,7 @@ export function WasteMarketplaceContent() {
   };
 
   const filtered = listings.filter((l) => {
-    const isSeller = isSameUser(l.poster_id, l.poster_email);
+    const isSeller = isSameUser(l.poster_id, l.poster_email, l.poster_name);
     const isBuyer = user && Number(l.claimed_by_id) === Number(user.id);
     if (viewMode === 'mine' && user && !isSeller && !isBuyer) return false;
     // Remove completed listings from the main feed for everyone; hide claimed listings from other users
@@ -470,7 +516,7 @@ export function WasteMarketplaceContent() {
       {/* Listings Grid */}
       <div className="grid grid-cols-1 md:grid-cols-2 gap-5">
         {filtered.map((item) => {
-          const isOwner = isSameUser(item.poster_id, item.poster_email);
+          const isOwner = isSameUser(item.poster_id, item.poster_email, item.poster_name);
           const isFree = item.listing_type === 'free' || Number(item.asking_price) === 0;
           return (
             <div key={item.id} className="kc-card p-6 flex flex-col justify-between space-y-4 hover:border-[#6C47FF]/40 transition-colors">
@@ -850,8 +896,8 @@ export function WasteMarketplaceContent() {
       {/* PRODUCT DETAIL & REAL-TIME CHAT MODAL */}
       {detailItem && (
         <div className="fixed inset-0 z-50 bg-black/40 backdrop-blur-sm flex items-center justify-center p-4">
-          <div className="bg-white rounded-2xl max-w-4xl w-full max-h-[90vh] overflow-hidden shadow-2xl border border-[#ECEAF5] flex flex-col">
-            <div className="px-6 py-4 border-b border-[#ECEAF5] flex items-center justify-between">
+          <div className="bg-white rounded-2xl max-w-4xl w-full h-[88vh] max-h-[640px] overflow-hidden shadow-2xl border border-[#ECEAF5] flex flex-col">
+            <div className="px-6 py-4 border-b border-[#ECEAF5] flex items-center justify-between shrink-0">
               <div className="flex items-center gap-2.5 min-w-0">
                 <span className="px-2.5 py-0.5 rounded-full text-[11px] font-bold bg-[#F5F3FF] text-[#6C47FF]">
                   {detailItem.code}
@@ -875,14 +921,14 @@ export function WasteMarketplaceContent() {
               </button>
             </div>
 
-            <div className="grid grid-cols-1 md:grid-cols-12 flex-1 overflow-y-auto">
+            <div className="grid grid-cols-1 md:grid-cols-12 flex-1 min-h-0 overflow-hidden">
               {/* Left: Product Details */}
-              <div className="md:col-span-6 p-6 space-y-4 border-b md:border-b-0 md:border-r border-[#ECEAF5]">
+              <div className="md:col-span-6 p-5 space-y-3.5 border-b md:border-b-0 md:border-r border-[#ECEAF5] overflow-y-auto min-h-0">
                 {detailItem.photo_data && (
                   <img
                     src={detailItem.photo_data}
                     alt={detailItem.title}
-                    className="w-full h-56 object-cover rounded-xl border border-[#ECEAF5]"
+                    className="w-full h-40 object-cover rounded-xl border border-[#ECEAF5]"
                   />
                 )}
 
@@ -929,7 +975,7 @@ export function WasteMarketplaceContent() {
                   </div>
                 )}
 
-                {detailItem.status === 'open' && !isSameUser(detailItem.poster_id, detailItem.poster_email) && (
+                {detailItem.status === 'open' && !isSameUser(detailItem.poster_id, detailItem.poster_email, detailItem.poster_name) && (
                   user ? (
                     <button
                       type="button"
@@ -953,8 +999,8 @@ export function WasteMarketplaceContent() {
               </div>
 
               {/* Right: Real-Time Chat */}
-              <div className="md:col-span-6 flex flex-col bg-[#FAFAFC] h-[420px] md:h-auto md:min-h-[440px]">
-                <div className="px-5 py-3 bg-white border-b border-[#ECEAF5] flex items-center justify-between">
+              <div className="md:col-span-6 flex flex-col bg-[#FAFAFC] min-h-0 h-full overflow-hidden">
+                <div className="px-5 py-3 bg-white border-b border-[#ECEAF5] flex items-center justify-between shrink-0">
                   <div className="flex items-center gap-2">
                     <MessageSquare className="w-4 h-4 text-[#6C47FF]" />
                     <span className="text-xs font-bold text-[#111827]">Live Product Chat</span>
@@ -965,21 +1011,25 @@ export function WasteMarketplaceContent() {
                   </span>
                 </div>
 
-                <div className="flex-1 overflow-y-auto p-4 space-y-3">
+                <div className="flex-1 min-h-0 overflow-y-auto p-4 space-y-3">
                   {chatMessages.length === 0 && (
                     <div className="text-center py-12 text-xs text-[#6B7280]">
                       No messages yet. Start chatting with <strong>{detailItem.poster_name}</strong> about pickup time, quality, or price!
                     </div>
                   )}
-                  {chatMessages.map((msg) => {
-                    const isMine = isSameUser(msg.sender_id, msg.sender_email);
+                  {chatMessages.map((msg, idx) => {
+                    const isMine = isSameUser(msg.sender_id, msg.sender_email, msg.sender_name);
+                    const myDisplayName = msg.sender_name || user?.business_name || user?.name || 'You';
+                    const otherDisplayName = msg.sender_name
+                      ? `${msg.sender_name}${msg.sender_role ? ` (${msg.sender_role})` : ''}`
+                      : 'User';
                     return (
-                      <div key={msg.id} className={`flex flex-col ${isMine ? 'items-end' : 'items-start'}`}>
-                        <div className="text-[10px] text-[#6B7280] mb-0.5 px-1">
-                          {isMine ? 'You' : `${msg.sender_name} (${msg.sender_role})`}
+                      <div key={msg.id || `${idx}-${msg.message}`} className={`flex flex-col ${isMine ? 'items-end' : 'items-start'}`}>
+                        <div className="text-[10px] text-[#6B7280] mb-0.5 px-1 font-medium">
+                          {isMine ? `${myDisplayName} (You)` : otherDisplayName}
                         </div>
                         <div
-                          className={`max-w-[82%] rounded-2xl px-3.5 py-2 text-xs leading-relaxed ${
+                          className={`max-w-[78%] break-words rounded-2xl px-3.5 py-2 text-xs leading-relaxed ${
                             isMine
                               ? 'bg-[#6C47FF] text-white rounded-br-sm'
                               : 'bg-white border border-[#ECEAF5] text-[#111827] rounded-bl-sm'
@@ -993,7 +1043,7 @@ export function WasteMarketplaceContent() {
                   <div ref={chatEndRef} />
                 </div>
 
-                <div className="p-3 bg-white border-t border-[#ECEAF5] space-y-2">
+                <div className="p-3 bg-white border-t border-[#ECEAF5] space-y-2 shrink-0">
                   {modalError && (
                     <div className="rounded-lg bg-[#FEF2F2] border border-[#FECACA] px-3 py-2 text-[11px] font-medium text-[#991B1B]">
                       {modalError}

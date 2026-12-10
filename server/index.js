@@ -1564,7 +1564,7 @@ app.get('/api/listings/:id/messages', async (req, res) => {
       sql: 'SELECT * FROM listing_messages WHERE listing_id = ? ORDER BY id ASC',
       args: [listingId],
     });
-    res.json({ messages: result.rows });
+    res.json({ messages: result.rows, ephemeral: isEphemeralVercelDb() });
   } catch (err) {
     res.status(500).json({ error: err.message });
   }
